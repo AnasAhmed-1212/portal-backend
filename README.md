@@ -1,5 +1,10 @@
 # portal-backend
 
+## Petroleum invoices
+
+The separate petroleum section is enabled per employee from **Admin → Users →
+Allow petroleum invoices**. See [workflow, FBR references and recovery](docs/petroleum-invoices.md).
+
 ## Environment Variables
 
 Set these values in Vercel Project Settings -> Environment Variables:
@@ -7,6 +12,8 @@ Set these values in Vercel Project Settings -> Environment Variables:
 - `MONGO_URL` (or `MONGODB_URI`)
 - `JWT_KEY`
 - `FBR_API_BASE_URL` (optional; defaults to `https://gw.fbr.gov.pk/di_data/v1/di`)
+- `DNS_SERVERS` (optional; comma-separated DNS server IPs when the system resolver
+  refuses MongoDB Atlas SRV/TXT lookups, for example `1.1.1.1,8.8.8.8`)
 
 Important:
 

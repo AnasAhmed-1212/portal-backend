@@ -54,7 +54,10 @@ const createUser = async (req, res) => {
       return res.status(403).json({ success: false, error: "Forbidden - Admin access required" });
     }
 
-    const { name, email, password, role, sellerId, isActive } = req.body;
+    const { name, email, password, role, sellerId, isActive, canManagePetroleumInvoices } = req.body;
+    if (canManagePetroleumInvoices !== undefined && typeof canManagePetroleumInvoices !== "boolean") {
+      return res.status(400).json({ success: false, error: "Petroleum invoice access must be true or false" });
+    }
     const normalizedRole = role || "Employee";
 
     // Check if user already exists
@@ -87,7 +90,8 @@ const createUser = async (req, res) => {
       password: hashedPassword,
       role: normalizedRole,
       sellerId: normalizedRole === "admin" ? null : sellerId,
-      isActive: isActive !== undefined ? isActive : true
+      isActive: isActive !== undefined ? isActive : true,
+      canManagePetroleumInvoices: canManagePetroleumInvoices ?? false,
     });
 
     await newUser.save();
@@ -113,7 +117,10 @@ const updateUser = async (req, res) => {
     }
 
     const { id } = req.params;
-    const { name, email, role, sellerId, isActive, password } = req.body;
+    const { name, email, role, sellerId, isActive, password, canManagePetroleumInvoices } = req.body;
+    if (canManagePetroleumInvoices !== undefined && typeof canManagePetroleumInvoices !== "boolean") {
+      return res.status(400).json({ success: false, error: "Petroleum invoice access must be true or false" });
+    }
 
     // Check if user exists
     const user = await User.findById(id);
@@ -147,6 +154,7 @@ const updateUser = async (req, res) => {
     if (hasSellerUpdate) user.sellerId = sellerId || null;
     if (nextRole === "admin") user.sellerId = null;
     if (isActive !== undefined) user.isActive = isActive;
+    if (canManagePetroleumInvoices !== undefined) user.canManagePetroleumInvoices = canManagePetroleumInvoices;
     if (password) user.password = await bcrypt.hash(password, 10);
 
     await user.save();

@@ -47,6 +47,7 @@ const login = async (req , res) => {
       email: user.email,
       role: user.role,
       isActive: user.isActive,
+      canManagePetroleumInvoices: user.role === "admin" || user.canManagePetroleumInvoices === true,
       sellerId: user.sellerId ? {
         _id: user.sellerId._id,
         sellerBusinessName: user.sellerId.sellerBusinessName,
@@ -74,6 +75,7 @@ const verify = (req , res) => {
      email: user.email,
      role: user.role,
      isActive: user.isActive,
+     canManagePetroleumInvoices: user.role === "admin" || user.canManagePetroleumInvoices === true,
      sellerId: user.sellerId ? {
        _id: user.sellerId._id,
        sellerBusinessName: user.sellerId.sellerBusinessName,

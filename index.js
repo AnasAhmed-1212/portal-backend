@@ -12,6 +12,7 @@ import sellerRoutes from "./routes/sellerRoutes.js"
 import invoiceRouters from "./routes/invoice1.js"
 import userRouter from "./routes/user.js";
 import sandboxRouter from "./routes/sandboxRoutes.js";
+import petroleumInvoiceRouter from "./routes/petroleumInvoices.js";
 
 dotenv.config();
 const app = express();
@@ -68,7 +69,11 @@ app.use(async (req, res, next) => {
     next();
   } catch (error) {
     console.error("Database connection error:", error);
-    res.status(500).json({ message: "Database connection failed" });
+    res.status(500).json({
+      success: false,
+      error: "Database connection failed",
+      message: "Database connection failed",
+    });
   }
 });
 app.use("/api/auth", authRouter);
@@ -79,6 +84,7 @@ app.use("/api/seller", sellerRoutes);
 app.use("/api/user", userRouter);
 app.use("/api/create", invoiceRouters);
 app.use("/api/sandbox", sandboxRouter);
+app.use("/api/petroleum-invoices", petroleumInvoiceRouter);
 
 if (!process.env.VERCEL) {
   const port = Number(process.env.PORT) || 2703;

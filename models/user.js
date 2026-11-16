@@ -32,6 +32,7 @@ const userSchema = new mongoose.Schema({
   profileImage: {
     type: String
   },
+  canManagePetroleumInvoices: { type: Boolean, default: false },
   createdAt: {
     type: Date,
     default: Date.now
