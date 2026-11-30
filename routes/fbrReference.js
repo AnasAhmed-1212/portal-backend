@@ -14,6 +14,12 @@ const endpoints = {
   SroSchedule: ["v1/SroSchedule", ["rate_id", "date", "origination_supplier_csv"]],
   SROItem: ["v2/SROItem", ["date", "sro_id"]],
 };
+const provinceParameters = {
+  SaleTypeToRate: "originationSupplier",
+  SroSchedule: "origination_supplier_csv",
+};
+const provinceKey = (name) => String(name ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+
 export const createReferenceRouter = ({ fetchImpl = fetch } = {}) => {
   const router = express.Router();
   router.use(verifyUser);
@@ -36,13 +42,29 @@ export const createReferenceRouter = ({ fetchImpl = fetch } = {}) => {
       const seller = await Seller.findById(sellerId).select("+fbrToken");
       if (!seller || !seller.isActive) return res.status(403).json({ success: false, error: "Active seller required" });
       const token = decryptToken(seller.fbrToken, tokenContext("Seller", seller._id, "fbrToken"));
-      const url = new URL(`https://gw.fbr.gov.pk/pdi/${path}`);
-      for (const key of allowed) if (req.query[key] !== undefined) url.searchParams.set(key, req.query[key]);
-      const upstream = await fetchImpl(url, {
+      const fetchReference = (url) => fetchImpl(url, {
         headers: { Authorization: `Bearer ${token}` },
         signal: AbortSignal.timeout(15000),
         redirect: "error",
       });
+      const url = new URL(`https://gw.fbr.gov.pk/pdi/${path}`);
+      for (const key of allowed) if (req.query[key] !== undefined) url.searchParams.set(key, req.query[key]);
+      const provinceParameter = provinceParameters[req.params.operation];
+      if (provinceParameter) {
+        const response = await fetchReference(new URL("https://gw.fbr.gov.pk/pdi/v1/provinces"));
+        if (!response.ok) return res.status(502).json({ success: false, error: "FBR province lookup failed" });
+        const body = await response.json();
+        const provinces = Array.isArray(body) ? body : body?.data;
+        const province = Array.isArray(provinces) && provinces.find((entry) =>
+          provinceKey(entry?.stateProvinceDesc) === provinceKey(seller.sellerProvince)
+        );
+        const code = String(province?.stateProvinceCode ?? "");
+        if (!/^\d+$/.test(code)) {
+          return res.status(422).json({ success: false, error: "The seller province does not match FBR's province list" });
+        }
+        url.searchParams.set(provinceParameter, code);
+      }
+      const upstream = await fetchReference(url);
       if (!upstream.ok) return res.status(502).json({ success: false, error: "FBR reference request failed" });
       const body = await upstream.json();
       // Do not forward upstream headers, credentials, or arbitrary diagnostic objects.

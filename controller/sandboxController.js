@@ -4,6 +4,7 @@ import mongoose from "mongoose";
 import SandboxBuyer from "../models/sandboxBuyer.js";
 import SandboxSeller from "../models/sandboxSeller.js";
 import { getSandboxScenario, sandboxScenarios } from "../config/sandboxScenarios.js";
+import { inspectFbrInvoiceResponse } from "../services/fbrInvoiceResponse.js";
 
 const SANDBOX_ENDPOINTS = {
   validate: "https://gw.fbr.gov.pk/di_data/v1/di/validateinvoicedata_sb",
@@ -41,18 +42,6 @@ const parseResponseBody = async (response) => {
       return { raw: rawBody };
     }
   }
-};
-
-const extractFbrError = (responseBody) => {
-  const validation = responseBody?.validationResponse;
-  if (typeof validation?.error === "string" && validation.error.trim()) return validation.error;
-
-  const itemErrors = (validation?.invoiceStatuses || [])
-    .map((entry) => entry?.error || entry?.errorDescription || entry?.errorCode)
-    .filter(Boolean);
-  if (itemErrors.length) return itemErrors.join("; ");
-  if (typeof responseBody?.message === "string" && responseBody.message.trim()) return responseBody.message;
-  return "FBR rejected the sandbox scenario";
 };
 
 const serializeSeller = (seller) => ({
@@ -332,7 +321,7 @@ const buildSandboxPayload = (seller, scenarioConfig, buyer, item) => ({
       fixedNotifiedValueOrRetailPrice: toNumber(item.fixedNotifiedValueOrRetailPrice),
       salesTaxApplicable: toNumber(item.salesTaxApplicable),
       salesTaxWithheldAtSource: toNumber(item.salesTaxWithheldAtSource),
-      extraTax: item.extraTax === "" ? "" : toNumber(item.extraTax),
+      ...(item.extraTax === "" || item.extraTax == null ? {} : { extraTax: toNumber(item.extraTax) }),
       furtherTax: toNumber(item.furtherTax),
       sroScheduleNo: String(item.sroScheduleNo || ""),
       fedPayable: toNumber(item.fedPayable),
@@ -385,11 +374,8 @@ export const runSandboxScenario = async (req, res) => {
     });
     const responseBody = await parseResponseBody(fbrResponse);
 
-    const statusCode = String(responseBody?.validationResponse?.statusCode || responseBody?.statusCode || "");
-    const validationStatus = String(responseBody?.validationResponse?.status || "").toLowerCase();
-    const accepted = fbrResponse.ok && (
-      statusCode === "00" || validationStatus === "valid" || Boolean(responseBody?.invoiceNumber)
-    );
+    const resultStatus = inspectFbrInvoiceResponse(fbrResponse.ok, responseBody, action === "post");
+    const accepted = resultStatus.valid;
     const index = seller.scenarioResults.findIndex((entry) => entry.scenarioId === scenarioId);
     const previousResult = index >= 0 ? seller.scenarioResults[index] : null;
     const status = accepted
@@ -419,7 +405,7 @@ export const runSandboxScenario = async (req, res) => {
       fbrHttpStatus: fbrResponse.status,
       requestPayload: payload,
       fbrResponse: responseBody,
-      error: accepted ? undefined : extractFbrError(responseBody),
+      error: accepted ? undefined : resultStatus.error,
     });
   } catch (error) {
     const timedOut = error.name === "TimeoutError" || error.name === "AbortError";

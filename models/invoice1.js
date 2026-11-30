@@ -6,6 +6,7 @@ const itemSchema = new mongoose.Schema({
   rate: { type: String, required: true }, // Tax percentage string like "18%"
   uoM: { type: String, required: true },
   quantity: { type: Number, required: true },
+  unitPrice: Number,
   totalValues: { type: Number, required: true },
   valueSalesExcludingST: { type: Number, required: true },
   fixedNotifiedValueOrRetailPrice: { type: Number, default: 0.0 }, 
@@ -68,6 +69,7 @@ const invoiceSchema = new mongoose.Schema({
     type: Boolean,
     default: false
   },
+  fbrPostPending: { type: Boolean, default: false },
   
   // FBR Response tracking
   fbrResponse: {

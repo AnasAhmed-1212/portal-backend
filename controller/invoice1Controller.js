@@ -3,6 +3,7 @@ import { audit } from "../security/audit.js";
 import Invoice from "../models/invoice1.js";
 import Seller from "../models/seller.js";
 import mongoose from "mongoose";
+import { inspectFbrInvoiceResponse } from "../services/fbrInvoiceResponse.js";
 
 const FBR_API_BASE_URL = String(
   process.env.FBR_API_BASE_URL || "https://gw.fbr.gov.pk/di_data/v1/di"
@@ -10,6 +11,21 @@ const FBR_API_BASE_URL = String(
 const FBR_PRODUCTION_VALIDATE_ENDPOINT = `${FBR_API_BASE_URL}/validateinvoicedata`;
 const FBR_PRODUCTION_POST_ENDPOINT = `${FBR_API_BASE_URL}/postinvoicedata`;
 const FBR_TRANSIENT_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
+const editableInvoice = { isPublished: { $ne: true }, fbrPostPending: { $ne: true } };
+const pendingMessage = "FBR publication is awaiting confirmation. Ask your administrator to reconcile this invoice in FBR/IRIS.";
+
+const roundMoney = (value) => Math.round((value + Number.EPSILON * Math.abs(value)) * 100) / 100;
+
+const calculateLineTax = (item) => {
+  if (item.rate === "Exempt") return 0;
+  if (/^3rd schedule goods$/i.test(item.saleType)) return null;
+  const percentage = /^(\d+(?:\.\d+)?)%$/.exec(item.rate);
+  if (percentage) return roundMoney(item.valueSalesExcludingST * Number(percentage[1]) / 100);
+  const combined = /^(\d+(?:\.\d+)?)% along with rupees (\d+(?:\.\d+)?) per kilogram$/i.exec(item.rate);
+  if (combined) return roundMoney(item.valueSalesExcludingST * Number(combined[1]) / 100 + item.quantity * Number(combined[2]));
+  const perUnit = /^(?:rs\.?\s*|rupees\s+)(\d+(?:\.\d+)?)\s*(?:per\s+|\/\s*)(?:unit|kilogram|kg)$/i.exec(item.rate);
+  return perUnit ? roundMoney(item.quantity * Number(perUnit[1])) : null;
+};
 
 const getUserSellerId = (user) => user?.sellerId?._id?.toString?.() || user?.sellerId?.toString?.() || null;
 
@@ -55,7 +71,7 @@ const normalizeInvoicePetroleumLevies = (items) => {
     const isPetroleumProduct =
       toCleanStringValue(normalizedItem.saleType, "").toLowerCase() === "petroleum products";
 
-    if (isPetroleumProduct) {
+    if (isPetroleumProduct && normalizedItem.petroleumLevyOn != null && normalizedItem.petroleumLevyOn !== "") {
       const levy = toPetroleumLevyNumber(normalizedItem.petroleumLevyOn);
       if (!Number.isFinite(levy)) {
         throw new Error(`items[${index}].petroleumLevyOn must be a non-negative number`);
@@ -84,27 +100,23 @@ const normalizeRegistrationNumber = (value) => {
 const toRateString = (value) => {
   if (typeof value === "string") {
     const trimmed = value.trim();
-    if (!trimmed) return "0%";
+    if (!trimmed) return "";
     if (/^exempt%?$/i.test(trimmed)) return "Exempt";
     // Preserve reference API descriptions; only numeric rates need a percent sign.
-    return /^\d+(?:\.\d+)?$/.test(trimmed) ? `${trimmed}%` : trimmed;
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) return `${trimmed}%`;
+    return trimmed.replace(/^(\d+(?:\.\d+)?)(?= along with rupees \d+(?:\.\d+)? per kilogram$)/i, "$1%");
   }
-  return `${toNumber(value, 0)}%`;
+  return typeof value === "number" && Number.isFinite(value) ? `${value}%` : "";
 };
 
 const toDateOnly = (value) => {
-  if (!value) return new Date().toISOString().slice(0, 10);
+  if (!value) return "";
   const direct = String(value).slice(0, 10);
   if (/^\d{4}-\d{2}-\d{2}$/.test(direct)) return direct;
 
   const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime())) return new Date().toISOString().slice(0, 10);
+  if (Number.isNaN(parsed.getTime())) return "";
   return parsed.toISOString().slice(0, 10);
-};
-
-const hasNegativeText = (value) => {
-  if (!value || typeof value !== "string") return false;
-  return /(invalid|error|failed|failure|rejected|not\s*valid|exception)/i.test(value);
 };
 
 const cleanBearerToken = (value) =>
@@ -154,7 +166,8 @@ const sendFbrRequest = async ({ endpoint, token, payload, maxAttempts = 1 }) => 
       lastResult = { response, body, attempt };
 
       const shouldRetry =
-        attempt < maxAttempts && FBR_TRANSIENT_STATUSES.has(response.status);
+        attempt < maxAttempts && FBR_TRANSIENT_STATUSES.has(response.status) &&
+        !inspectFbrInvoiceResponse(response.ok, body).malformed;
       if (!shouldRetry) return lastResult;
     } catch (error) {
       lastNetworkError = error;
@@ -166,94 +179,6 @@ const sendFbrRequest = async ({ endpoint, token, payload, maxAttempts = 1 }) => 
 
   if (lastResult) return lastResult;
   throw lastNetworkError || new Error("FBR request failed without a response");
-};
-
-const isSuccessCode = (code) => {
-  const value = String(code ?? "").trim().toUpperCase();
-  return value === "00" || value === "0" || value === "200" || value === "SUCCESS" || value === "SUCCESSFUL";
-};
-
-const validateFbrPublishResponse = (httpOk, responseBody) => {
-  if (!httpOk) {
-    return { isValid: false, reason: "HTTP status is not successful" };
-  }
-
-  if (!responseBody || typeof responseBody !== "object") {
-    return { isValid: false, reason: "FBR response is not valid JSON object" };
-  }
-
-  if (responseBody.success === false) {
-    return { isValid: false, reason: "FBR success flag is false" };
-  }
-
-  if (responseBody.error || (Array.isArray(responseBody.errors) && responseBody.errors.length > 0)) {
-    return { isValid: false, reason: "FBR returned error details" };
-  }
-
-  if (hasNegativeText(responseBody.message) || hasNegativeText(responseBody.status)) {
-    return { isValid: false, reason: "FBR response message indicates failure" };
-  }
-
-  const candidateCodes = [
-    responseBody.statusCode,
-    responseBody.Code,
-    responseBody.responseCode,
-    responseBody.code,
-    responseBody?.validationResponse?.statusCode,
-    responseBody?.validationResponse?.responseCode,
-  ].filter((code) => code !== undefined && code !== null && String(code).trim() !== "");
-
-  if (candidateCodes.length > 0 && !candidateCodes.some((code) => isSuccessCode(code))) {
-    return { isValid: false, reason: "FBR response code is not successful" };
-  }
-
-  return { isValid: true, reason: "FBR response accepted" };
-};
-
-const extractInvoiceNumber = (responseBody) => {
-  if (!responseBody || typeof responseBody !== "object") return "";
-
-  const candidates = [
-    responseBody.invoiceNumber,
-    responseBody.invoicenumber,
-    responseBody.invoiceNo,
-    responseBody.invoice_no,
-    responseBody?.data?.invoiceNumber,
-    responseBody?.data?.invoiceNo,
-    responseBody?.validationResponse?.invoiceNumber,
-    responseBody?.validationResponse?.invoiceNo,
-    responseBody?.invoiceStatuses?.[0]?.invoiceNumber,
-    responseBody?.invoiceStatuses?.[0]?.invoiceNo,
-  ];
-
-  const found = candidates.find((value) => value !== undefined && value !== null && String(value).trim() !== "");
-  return found ? String(found).trim() : "";
-};
-
-const extractFbrError = (responseBody) => {
-  const validation = responseBody?.validationResponse;
-  const errors = [];
-
-  if (validation?.errorCode) errors.push(`FBR ${validation.errorCode}`);
-  if (typeof validation?.error === "string" && validation.error.trim()) {
-    errors.push(validation.error.trim());
-  }
-
-  const itemStatuses = validation?.invoiceStatuses || responseBody?.invoiceStatuses;
-  for (const itemStatus of Array.isArray(itemStatuses) ? itemStatuses : []) {
-    const itemError = itemStatus?.error || itemStatus?.errorDescription || itemStatus?.errorCode;
-    if (itemError) errors.push(String(itemError));
-  }
-
-  if (errors.length) return [...new Set(errors)].join(": ");
-  if (typeof responseBody?.error === "string" && responseBody.error.trim()) {
-    const code = responseBody.Code || responseBody.code;
-    return code ? `FBR ${code}: ${responseBody.error.trim()}` : responseBody.error.trim();
-  }
-  if (typeof responseBody?.message === "string" && responseBody.message.trim()) {
-    return responseBody.message.trim();
-  }
-  return "FBR rejected invoice payload";
 };
 
 const validateFbrPayloadPattern = (payload) => {
@@ -284,7 +209,6 @@ const validateFbrPayloadPattern = (payload) => {
     fixedNotifiedValueOrRetailPrice: "number",
     salesTaxApplicable: "number",
     salesTaxWithheldAtSource: "number",
-    extraTax: "number",
     furtherTax: "number",
     sroScheduleNo: "string",
     fedPayable: "number",
@@ -299,7 +223,9 @@ const validateFbrPayloadPattern = (payload) => {
     }
 
     if (type === "date") {
-      if (typeof payload[key] !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(payload[key])) {
+      const date = new Date(payload[key]);
+      if (typeof payload[key] !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(payload[key]) ||
+        !Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== payload[key]) {
         return { valid: false, error: `Invalid date format for ${key}. Expected yyyy-MM-dd` };
       }
       continue;
@@ -319,6 +245,19 @@ const validateFbrPayloadPattern = (payload) => {
 
   if (!payload.items.length) {
     return { valid: false, error: "At least one item is required in items array" };
+  }
+
+  if (!["Sale Invoice", "Debit Note", "Credit Note"].includes(payload.invoiceType)) {
+    return { valid: false, error: "Select a valid invoice type" };
+  }
+  if (payload.invoiceType !== "Sale Invoice" && !payload.invoiceRefNo) {
+    return { valid: false, error: "Enter the original FBR invoice number for this note" };
+  }
+  if (!["Registered", "Unregistered"].includes(payload.buyerRegistrationType)) {
+    return { valid: false, error: "Select Registered or Unregistered for the buyer" };
+  }
+  for (const field of ["sellerBusinessName", "sellerProvince", "sellerAddress", "buyerBusinessName", "buyerProvince", "buyerAddress"]) {
+    if (!payload[field]) return { valid: false, error: `${field} is required` };
   }
 
   for (const field of ["sellerNTNCNIC", "buyerNTNCNIC"]) {
@@ -346,21 +285,28 @@ const validateFbrPayloadPattern = (payload) => {
           error: `Invalid type for items[${index}].${key}. Expected ${type}`,
         };
       }
+      if (type === "number" && (!Number.isFinite(item[key]) || item[key] < 0)) {
+        return { valid: false, error: `Item ${index + 1}: ${key} must be a non-negative amount` };
+      }
     }
-
-    if (!item.productDescription.trim()) {
-      return { valid: false, error: `items[${index}].productDescription is required` };
+    const line = `Item ${index + 1}`;
+    for (const field of ["hsCode", "productDescription", "rate", "uoM", "saleType"]) {
+      if (!item[field]) return { valid: false, error: `${line}: ${field} is required` };
     }
-
-    if (
-      item.saleType.trim().toLowerCase() === "petroleum products" &&
-      (typeof item.petroleumLevyOn !== "number" ||
-        !Number.isFinite(item.petroleumLevyOn) ||
-        item.petroleumLevyOn < 0)
-    ) {
+    if (!/^\d{4}\.\d{4}$/.test(item.hsCode)) {
+      return { valid: false, error: `${line}: HS code must use 0000.0000 format` };
+    }
+    if (item.extraTax !== undefined && (!Number.isFinite(item.extraTax) || item.extraTax < 0)) {
+      return { valid: false, error: `${line}: Extra tax must be a non-negative amount` };
+    }
+    if (/^3rd schedule goods$/i.test(item.saleType) && item.fixedNotifiedValueOrRetailPrice <= 0) {
+      return { valid: false, error: `${line}: Third Schedule goods require a fixed notified value or retail price` };
+    }
+    const expectedTax = calculateLineTax(item);
+    if (expectedTax !== null && Math.abs(item.salesTaxApplicable - expectedTax) > 0.000001) {
       return {
         valid: false,
-        error: `items[${index}].petroleumLevyOn must be a non-negative number for Petroleum Products`,
+        error: `${line}: Sales tax is ${item.salesTaxApplicable.toFixed(2)}, but the submitted sales value and rate give ${expectedTax.toFixed(2)}. Edit and save the invoice before publishing.`,
       };
     }
 
@@ -372,40 +318,37 @@ const validateFbrPayloadPattern = (payload) => {
 const buildFbrItem = (item) => {
   const valueSalesExcludingST = toNumber(item.valueSalesExcludingST, 0);
   const salesTaxApplicable = toNumber(item.salesTaxApplicable, 0);
-  const extraTax = toNumber(item.extraTax, 0);
+  const extraTax = item.extraTax === "" || item.extraTax == null ? undefined : Number(item.extraTax);
   const furtherTax = toNumber(item.furtherTax, 0);
   const fedPayable = toNumber(item.fedPayable, 0);
   const saleType = toCleanStringValue(item.saleType, "");
   const calculatedTotal =
-    valueSalesExcludingST + salesTaxApplicable + extraTax + furtherTax;
+    roundMoney(valueSalesExcludingST + salesTaxApplicable + (extraTax ?? 0) + furtherTax + fedPayable);
   const storedTotal = toNumber(item.totalValues, calculatedTotal);
 
   return {
     hsCode: toCleanStringValue(item.hsCode, ""),
     productDescription: toCleanStringValue(item.productDescription, ""),
     rate: toRateString(item.rate),
-    uoM: toCleanStringValue(item.uoM, ""),
+    uoM: toStringValue(item.uoM).trim(),
     quantity: toNumber(item.quantity, 0),
     totalValues: storedTotal,
     valueSalesExcludingST,
     fixedNotifiedValueOrRetailPrice: toNumber(item.fixedNotifiedValueOrRetailPrice, 0),
     salesTaxApplicable,
     salesTaxWithheldAtSource: toNumber(item.salesTaxWithheldAtSource, 0),
-    extraTax,
+    ...(extraTax === undefined ? {} : { extraTax }),
     furtherTax,
     sroScheduleNo: toCleanStringValue(item.sroScheduleNo, ""),
     fedPayable,
     discount: toNumber(item.discount, 0),
     saleType,
     sroItemSerialNo: toCleanStringValue(item.sroItemSerialNo, ""),
-    ...(saleType.toLowerCase() === "petroleum products"
-      ? { petroleumLevyOn: toPetroleumLevyNumber(item.petroleumLevyOn) }
-      : {}),
   };
 };
 
 const buildFbrPayload = (invoice) => ({
-  invoiceType: toCleanStringValue(invoice.invoiceType, "Sale Invoice"),
+  invoiceType: toCleanStringValue(invoice.invoiceType),
   invoiceDate: toDateOnly(invoice.invoiceDate),
   sellerNTNCNIC: normalizeRegistrationNumber(invoice.sellerNTNCNIC),
   sellerBusinessName: toCleanStringValue(invoice.sellerBusinessName, ""),
@@ -415,7 +358,7 @@ const buildFbrPayload = (invoice) => ({
   buyerBusinessName: toCleanStringValue(invoice.buyerBusinessName, ""),
   buyerProvince: toCleanStringValue(invoice.buyerProvince, ""),
   buyerAddress: toCleanStringValue(invoice.buyerAddress, ""),
-  buyerRegistrationType: toCleanStringValue(invoice.buyerRegistrationType, "Registered"),
+  buyerRegistrationType: toCleanStringValue(invoice.buyerRegistrationType),
   invoiceRefNo: /^(debit|credit)\s+note$/i.test(toCleanStringValue(invoice.invoiceType, ""))
     ? toCleanStringValue(invoice.invoiceRefNo, "")
     : "",
@@ -456,6 +399,7 @@ export const createInvoice = async (req, res) => {
     delete invoiceData.publishedAt;
     delete invoiceData.fbrResponse;
     delete invoiceData.invoiceNumber;
+    delete invoiceData.fbrPostPending;
     const newInvoice = new Invoice(invoiceData);
     const savedInvoice = await newInvoice.save();
 
@@ -557,6 +501,7 @@ export const updateInvoice = async (req, res) => {
       }
     }
 
+    if (invoice.fbrPostPending) return res.status(409).json({ success: false, error: pendingMessage });
     if (invoice.isPublished) {
       return res.status(400).json({
         success: false,
@@ -613,6 +558,7 @@ export const updateInvoice = async (req, res) => {
     }
 
     Object.assign(invoice, updates);
+    invoice.$where = { ...editableInvoice, updatedAt: invoice.updatedAt };
     await invoice.save();
 
     return res.status(200).json({
@@ -621,6 +567,9 @@ export const updateInvoice = async (req, res) => {
       data: invoice,
     });
   } catch (error) {
+    if (error instanceof mongoose.Error.DocumentNotFoundError) {
+      return res.status(409).json({ success: false, error: "The invoice changed. Reload it before saving." });
+    }
     return res.status(500).json({
       success: false,
       error: error.message || "Failed to update invoice",
@@ -651,7 +600,12 @@ export const deleteInvoice = async (req, res) => {
       }
     }
 
-    await Invoice.findByIdAndDelete(id);
+    if (invoice.fbrPostPending) return res.status(409).json({ success: false, error: pendingMessage });
+    const deleted = await Invoice.findOneAndDelete({
+      _id: id, fbrPostPending: { $ne: true }, updatedAt: invoice.updatedAt,
+      isPublished: invoice.isPublished ? true : { $ne: true },
+    });
+    if (!deleted) return res.status(409).json({ success: false, error: "The invoice changed. Reload it before deleting." });
 
     return res.status(200).json({
       success: true,
@@ -690,8 +644,12 @@ export const publishInvoice = async (req, res) => {
       }
     }
 
+    if (invoice.fbrPostPending) return res.status(409).json({ success: false, error: pendingMessage, fbrPostPending: true });
     if (invoice.isPublished) {
       return res.status(400).json({ success: false, error: "Invoice is already published" });
+    }
+    if (req.body?.updatedAt && new Date(req.body.updatedAt).getTime() !== invoice.updatedAt?.getTime()) {
+      return res.status(409).json({ success: false, error: "The invoice changed. Reload it before publishing." });
     }
 
     const seller = await Seller.findById(invoice.sellerId).select("+fbrToken");
@@ -711,7 +669,7 @@ export const publishInvoice = async (req, res) => {
     if (!payloadValidation.valid) {
       return res.status(422).json({
         success: false,
-        error: "FBR payload does not match required JSON pattern",
+        error: payloadValidation.error,
         validationError: payloadValidation.error,
         requestPayload: fbrPayload,
       });
@@ -745,21 +703,21 @@ export const publishInvoice = async (req, res) => {
 
     const validationResponse = fbrValidationResult.response;
     const validationBody = fbrValidationResult.body;
-    const payloadResponseValidation = validateFbrPublishResponse(
+    const payloadResponseValidation = inspectFbrInvoiceResponse(
       validationResponse.ok,
       validationBody
     );
 
-    if (!payloadResponseValidation.isValid) {
-      const gatewayFailure = FBR_TRANSIENT_STATUSES.has(validationResponse.status);
-      return res.status(gatewayFailure ? 502 : validationResponse.ok ? 422 : validationResponse.status).json({
+    if (!payloadResponseValidation.valid) {
+      const gatewayFailure = FBR_TRANSIENT_STATUSES.has(validationResponse.status) && !payloadResponseValidation.malformed;
+      return res.status(gatewayFailure ? 502 : validationResponse.ok || payloadResponseValidation.malformed ? 422 : validationResponse.status).json({
         success: false,
         error: gatewayFailure
           ? "FBR validation gateway is temporarily unavailable"
-          : extractFbrError(validationBody),
+          : payloadResponseValidation.error,
         validationError: gatewayFailure
           ? `FBR returned HTTP ${validationResponse.status} while validating the payload`
-          : payloadResponseValidation.reason,
+          : payloadResponseValidation.error,
         phase: "validation",
         fbrHttpStatus: validationResponse.status,
         attempts: fbrValidationResult.attempt,
@@ -768,9 +726,16 @@ export const publishInvoice = async (req, res) => {
       });
     }
 
-    // Do not automatically retry the actual publish call: a timeout or gateway
-    // error can happen after FBR has accepted the invoice, and retrying could
-    // create a duplicate fiscal invoice.
+    // Claim the validated revision before POST. An unknown result keeps the claim.
+    const claimed = await Invoice.updateOne(
+      { _id: invoice._id, updatedAt: invoice.updatedAt, ...editableInvoice },
+      { $set: { fbrPostPending: true } }
+    );
+    if (!claimed.matchedCount) {
+      return res.status(409).json({ success: false, error: "The invoice changed or is already being submitted. Reload it before publishing." });
+    }
+
+    const pendingFilter = { _id: invoice._id, fbrPostPending: true };
     let fbrPublishResult;
     try {
       fbrPublishResult = await sendFbrRequest({
@@ -778,67 +743,52 @@ export const publishInvoice = async (req, res) => {
         token: fbrToken,
         payload: fbrPayload,
       });
-    } catch (networkError) {
-      const networkDetails = getNetworkErrorDetails(networkError);
-      console.error("FBR publish network error:", networkDetails);
+      const { response, body } = fbrPublishResult;
+      const result = inspectFbrInvoiceResponse(response.ok, body, true);
+      if (!result.valid) {
+        const saved = await Invoice.updateOne(pendingFilter, { $set: { fbrPostPending: !result.rejected, fbrResponse: body } });
+        if (!saved.matchedCount) throw new Error("FBR rejection could not be recorded");
+        return res.status(result.rejected ? 422 : 502).json({
+          success: false,
+          error: result.rejected ? result.error : pendingMessage,
+          phase: "publish",
+          payloadValidated: true,
+          fbrPostPending: !result.rejected,
+          fbrHttpStatus: response.status,
+          requestPayload: fbrPayload,
+          fbrResponse: body,
+        });
+      }
+
+      const data = await Invoice.findOneAndUpdate(pendingFilter, { $set: {
+        isPublished: true,
+        fbrPostPending: false,
+        publishedAt: new Date(),
+        fbrResponse: body,
+        invoiceNumber: result.invoiceNumber,
+      } }, { new: true });
+      if (!data) throw new Error("FBR receipt could not be stored");
+      await audit(req, "invoice.fbr.accepted", data._id);
+
+      return res.status(200).json({
+        success: true,
+        message: body.message || "Invoice published successfully",
+        data,
+        requestPayload: fbrPayload,
+        fbrResponse: body,
+      });
+    } catch (error) {
+      console.error("FBR publication incomplete:", getNetworkErrorDetails(error));
       return res.status(502).json({
         success: false,
-        error: "Payload passed FBR validation, but the publish connection failed",
-        validationError: [networkDetails.message, networkDetails.code, networkDetails.cause]
-          .filter(Boolean)
-          .join(": "),
-        networkError: networkDetails,
+        error: pendingMessage,
         phase: "publish",
         payloadValidated: true,
+        fbrPostPending: true,
         requestPayload: fbrPayload,
+        fbrResponse: fbrPublishResult?.body,
       });
     }
-
-    const fbrResponse = fbrPublishResult.response;
-    const parsedBody = fbrPublishResult.body;
-
-    const responseValidation = validateFbrPublishResponse(fbrResponse.ok, parsedBody);
-
-    if (!responseValidation.isValid) {
-      const gatewayFailure = FBR_TRANSIENT_STATUSES.has(fbrResponse.status);
-      return res.status(gatewayFailure ? 502 : fbrResponse.ok ? 422 : fbrResponse.status).json({
-        success: false,
-        error: gatewayFailure
-          ? "Payload passed FBR validation, but the publishing gateway failed"
-          : extractFbrError(parsedBody),
-        validationError: gatewayFailure
-          ? `FBR returned HTTP ${fbrResponse.status} during publishing`
-          : responseValidation.reason,
-        phase: "publish",
-        payloadValidated: true,
-        fbrHttpStatus: fbrResponse.status,
-        requestPayload: fbrPayload,
-        fbrResponse: parsedBody,
-      });
-    }
-
-    invoice.isPublished = true;
-    invoice.publishedAt = new Date();
-    invoice.items.forEach((item) => {
-      if (toCleanStringValue(item.saleType, "").toLowerCase() === "petroleum products") {
-        item.petroleumLevyOn = toPetroleumLevyNumber(item.petroleumLevyOn, 0);
-      }
-    });
-    invoice.fbrResponse = parsedBody;
-    const fbrInvoiceNumber = extractInvoiceNumber(parsedBody);
-    if (fbrInvoiceNumber) {
-      invoice.invoiceNumber = fbrInvoiceNumber;
-    }
-    await invoice.save();
-    await audit(req, "invoice.fbr.accepted", invoice._id);
-
-    return res.status(200).json({
-      success: true,
-      message: parsedBody?.message || "Invoice published successfully",
-      data: invoice,
-      requestPayload: fbrPayload,
-      fbrResponse: parsedBody,
-    });
   } catch (error) {
     return res.status(500).json({
       success: false,

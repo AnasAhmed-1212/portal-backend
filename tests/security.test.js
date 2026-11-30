@@ -167,9 +167,10 @@ test("invoice creation cannot forge publication status or upstream receipts", as
   let data;
   stub(Invoice.prototype, "save", async function () { data = this.toObject(); return this; });
   const res = response();
-  await createInvoice({ user: employee, body: { isPublished: true, fbrResponse: { fake: true }, publishedAt: new Date(), invoiceNumber: "fake", items: [] } }, res);
+  await createInvoice({ user: employee, body: { isPublished: true, fbrPostPending: true, fbrResponse: { fake: true }, publishedAt: new Date(), invoiceNumber: "fake", items: [] } }, res);
   assert.equal(res.statusCode, 201);
   assert.equal(data.isPublished, false);
+  assert.equal(data.fbrPostPending, false);
   assert.equal(data.fbrResponse, null);
   assert.equal(data.invoiceNumber, undefined);
   assert.equal(invoiceRouter.stack.some((layer) => layer.route?.path?.includes("mark-published")), false);
@@ -180,7 +181,11 @@ test("publish decrypts server credential and preserves Exempt and optional unreg
   const invoice = new Invoice({ _id: id, sellerId, invoiceType: "Sale Invoice", invoiceDate: "2026-10-31", sellerNTNCNIC: "1234567", sellerBusinessName: "Test", sellerProvince: "Sindh", sellerAddress: "Test", buyerNTNCNIC: "", buyerRegistrationType: "Unregistered", buyerBusinessName: "Buyer", buyerProvince: "Sindh", buyerAddress: "Test", items: [{ hsCode: "0102.2930", productDescription: "Test", rate: "Exempt", uoM: "Units", quantity: 1, totalValues: 10, valueSalesExcludingST: 10, salesTaxApplicable: 0, saleType: "Exempt goods" }] });
   await invoice.validate();
   stub(Invoice, "findById", async () => invoice);
-  stub(invoice, "save", async () => invoice);
+  stub(Invoice, "updateOne", async (_filter, update) => {
+    Object.assign(invoice, update.$set);
+    return { matchedCount: 1 };
+  });
+  stub(Invoice, "findOneAndUpdate", async (_filter, update) => Object.assign(invoice, update.$set));
   stub(Seller, "findById", () => ({ select: async () => ({ _id: sellerId, isActive: true, fbrToken: encryptToken(secret, context) }) }));
   stub(mongoose.model("AuditEvent"), "create", async () => ({}));
   let calls = 0;
@@ -201,13 +206,114 @@ test("publish decrypts server credential and preserves Exempt and optional unreg
   await assert.rejects(invoice.validate(), /NTN\/CNIC/);
 });
 
+test("ordinary invoices stop on tax mismatches, Code 03 and invalid line status", async () => {
+  const invoice = mockOrdinaryInvoice();
+  const sent = [];
+  let body;
+  let upstreamStatus = 200;
+  stub(globalThis, "fetch", async (url, options) => {
+    sent.push({ endpoint: url.split("/").pop(), payload: JSON.parse(options.body) });
+    return { ok: upstreamStatus === 200, status: upstreamStatus, text: async () => JSON.stringify(body) };
+  });
+  const req = { user: employee, params: { id: String(invoice._id) } };
+
+  let res = response();
+  invoice.items[0].salesTaxApplicable = 0.18;
+  await publishInvoice(req, res);
+  assert.equal(res.statusCode, 422);
+  assert.match(res.body.error, /Item 1.*0\.19/);
+  assert.equal(sent.length, 0);
+
+  res = response();
+  invoice.items[0].salesTaxApplicable = 0.19;
+  upstreamStatus = 500;
+  body = { Code: "03", error: "Requested JSON in Malformed" };
+  await publishInvoice(req, res);
+  assert.equal(res.statusCode, 422);
+  assert.match(res.body.error, /FBR 03/);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].endpoint, "validateinvoicedata");
+  assert.equal("petroleumLevyOn" in sent[0].payload.items[0], false);
+  assert.equal("unitPrice" in sent[0].payload.items[0], false);
+  assert.equal("extraTax" in sent[0].payload.items[0], false);
+
+  res = response();
+  upstreamStatus = 200;
+  body = { validationResponse: { statusCode: "00", status: "Invalid", invoiceStatuses: [
+    { itemSNo: "1", statusCode: "01", status: "Invalid", errorCode: "0046", error: "Provide rate." },
+  ] } };
+  await publishInvoice(req, res);
+  assert.equal(res.statusCode, 422);
+  assert.match(res.body.error, /Item 1: 0046/);
+  assert.deepEqual(sent.map(({ endpoint }) => endpoint), ["validateinvoicedata", "validateinvoicedata"]);
+  assert.equal(invoice.isPublished, false);
+});
+
+test("ordinary invoices block duplicate posts and keep incomplete receipts awaiting confirmation", async () => {
+  const invoice = mockOrdinaryInvoice();
+  const sent = [];
+  stub(globalThis, "fetch", async (url) => {
+    const posting = url.endsWith("/postinvoicedata");
+    sent.push(posting);
+    const body = posting ? "" : JSON.stringify({ validationResponse: { statusCode: "00", status: "Valid" } });
+    return { ok: true, status: 200, text: async () => body };
+  });
+  const req = { user: employee, params: { id: String(invoice._id) } };
+  const responses = [response(), response()];
+  await Promise.all(responses.map((res) => publishInvoice(req, res)));
+  assert.deepEqual(responses.map((res) => res.statusCode).sort(), [409, 502]);
+  assert.equal(sent.filter(Boolean).length, 1);
+  assert.equal(invoice.isPublished, false);
+  assert.equal(invoice.fbrPostPending, true);
+  const res = response();
+  await publishInvoice(req, res);
+  assert.equal(res.statusCode, 409);
+  assert.equal(sent.filter(Boolean).length, 1);
+});
+
+test("an explicit FBR post rejection leaves the ordinary invoice editable", async () => {
+  const invoice = mockOrdinaryInvoice();
+  stub(globalThis, "fetch", async (url) => {
+    const validationResponse = url.endsWith("/postinvoicedata")
+      ? { statusCode: "01", status: "Invalid", errorCode: "0052", error: "Invalid HS code" }
+      : { statusCode: "00", status: "Valid" };
+    return { ok: true, status: 200, text: async () => JSON.stringify({ validationResponse }) };
+  });
+  const res = response();
+  await publishInvoice({ user: employee, params: { id: String(invoice._id) } }, res);
+  assert.equal(res.statusCode, 422);
+  assert.match(res.body.error, /0052: Invalid HS code/);
+  assert.equal(invoice.fbrPostPending, false);
+  assert.equal(invoice.isPublished, false);
+});
+
+function mockOrdinaryInvoice() {
+  const invoice = new Invoice({
+    _id: new mongoose.Types.ObjectId(), sellerId, invoiceType: "Sale Invoice", invoiceDate: "2026-11-30",
+    sellerNTNCNIC: "1234567", sellerBusinessName: "Test Seller", sellerProvince: "Sindh", sellerAddress: "Test",
+    buyerNTNCNIC: "", buyerRegistrationType: "Unregistered", buyerBusinessName: "Test Buyer", buyerProvince: "Sindh", buyerAddress: "Test",
+    items: [{ hsCode: "2710.1210", productDescription: "Test Product", rate: "18%", uoM: "Liter",
+      quantity: 1, unitPrice: 1.026, totalValues: 1.22, valueSalesExcludingST: 1.03,
+      salesTaxApplicable: 0.19, saleType: "Petroleum Products", petroleumLevyOn: 1 }],
+  });
+  stub(Invoice, "findById", async () => invoice);
+  stub(Invoice, "updateOne", async (filter, update) => {
+    const pending = filter.fbrPostPending === true;
+    if (Boolean(invoice.fbrPostPending) !== pending) return { matchedCount: 0 };
+    Object.assign(invoice, update.$set);
+    return { matchedCount: 1 };
+  });
+  stub(Seller, "findById", () => ({ select: async () => ({ _id: sellerId, isActive: true, fbrToken: encryptToken(secret, context) }) }));
+  return invoice;
+}
+
 let server;
 after(async () => { if (server) await new Promise((resolve) => server.close(resolve)); });
 test("authenticated reference proxy enforces seller scope, fixed destinations and no credential responses", async () => {
   let currentUser = employee;
   stub(User, "findById", () => ({ select() { return this; }, populate: async () => currentUser }));
   stub(Seller, "findById", () => {
-    const seller = { _id: sellerId, isActive: true, fbrToken: encryptToken(secret, context) };
+    const seller = { _id: sellerId, isActive: true, sellerProvince: "Sindh", fbrToken: encryptToken(secret, context) };
     return { then(resolve) { return Promise.resolve(seller).then(resolve); }, select: async () => seller };
   });
   let calls = 0;
@@ -217,7 +323,9 @@ test("authenticated reference proxy enforces seller scope, fixed destinations an
     assert.equal(url.origin, "https://gw.fbr.gov.pk");
     assert.equal(options.headers.Authorization, `Bearer ${secret}`);
     assert.equal(options.redirect, "error");
-    return { ok: true, json: async () => [{ stateProvinceDesc: "Sindh" }] };
+    if (url.pathname.endsWith("/SaleTypeToRate")) assert.equal(url.searchParams.get("originationSupplier"), "8");
+    if (url.pathname.endsWith("/SroSchedule")) assert.equal(url.searchParams.get("origination_supplier_csv"), "8");
+    return { ok: true, json: async () => [{ stateProvinceDesc: "Sindh", stateProvinceCode: 8 }] };
   } }));
   server = await new Promise((resolve) => { const instance = app.listen(0, "127.0.0.1", () => resolve(instance)); });
   const base = `http://127.0.0.1:${server.address().port}/reference`;
@@ -236,5 +344,7 @@ test("authenticated reference proxy enforces seller scope, fixed destinations an
   assert.equal((await fetch(`${base}/provinces`, { headers })).status, 403);
   currentUser = { ...employee, role: "admin", sellerId: null };
   assert.equal((await fetch(`${base}/provinces?sellerId=${sellerId}`, { headers })).status, 200);
-  assert.equal(calls, 2);
+  assert.equal((await fetch(`${base}/SaleTypeToRate?sellerId=${sellerId}&transTypeId=1&originationSupplier=1`, { headers })).status, 200);
+  assert.equal((await fetch(`${base}/SroSchedule?sellerId=${sellerId}&rate_id=1`, { headers })).status, 200);
+  assert.equal(calls, 6);
 });
