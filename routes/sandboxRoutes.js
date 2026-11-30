@@ -23,6 +23,9 @@ router.get("/sellers", getSandboxSellers);
 router.post("/sellers", createSandboxSeller);
 router.put("/sellers/:sellerId", updateSandboxSeller);
 router.delete("/sellers/:sellerId", deleteSandboxSeller);
+router.get("/buyers", getSandboxBuyers);
+router.post("/buyers", createSandboxBuyer);
+// Older portal builds still use these URLs for the shared directory.
 router.get("/sellers/:sellerId/buyers", getSandboxBuyers);
 router.post("/sellers/:sellerId/buyers", createSandboxBuyer);
 router.put("/buyers/:buyerId", updateSandboxBuyer);

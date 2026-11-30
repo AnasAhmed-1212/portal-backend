@@ -181,47 +181,50 @@ export const deleteSandboxSeller = async (req, res) => {
 
   const deleted = await SandboxSeller.findByIdAndDelete(sellerId);
   if (!deleted) return res.status(404).json({ success: false, error: "Sandbox seller not found" });
-  await SandboxBuyer.deleteMany({ sellerId });
   return res.status(200).json({ success: true, message: "Sandbox seller removed" });
 };
 
-export const getSandboxBuyers = async (req, res) => {
-  const { sellerId } = req.params;
+const validateLegacyBuyerRoute = async (sellerId, res) => {
+  if (sellerId === undefined) return true;
   if (!mongoose.Types.ObjectId.isValid(sellerId)) {
-    return res.status(400).json({ success: false, error: "Invalid sandbox seller id" });
+    res.status(400).json({ success: false, error: "Invalid sandbox seller id" });
+    return false;
   }
-  const sellerExists = await SandboxSeller.exists({ _id: sellerId });
-  if (!sellerExists) return res.status(404).json({ success: false, error: "Sandbox seller not found" });
+  if (!await SandboxSeller.exists({ _id: sellerId })) {
+    res.status(404).json({ success: false, error: "Sandbox seller not found" });
+    return false;
+  }
+  return true;
+};
 
-  const buyers = await SandboxBuyer.find({ sellerId }).sort({ createdAt: -1 });
-  return res.status(200).json({ success: true, data: buyers });
+const duplicateSandboxBuyerMessage = "This sandbox buyer is already saved in the shared list";
+
+export const getSandboxBuyers = async (req, res) => {
+  try {
+    if (!await validateLegacyBuyerRoute(req.params.sellerId, res)) return;
+    const buyers = await SandboxBuyer.find({}).sort({ createdAt: -1 });
+    return res.status(200).json({ success: true, data: buyers });
+  } catch {
+    return res.status(500).json({ success: false, error: "Unable to load sandbox buyers" });
+  }
 };
 
 export const createSandboxBuyer = async (req, res) => {
   try {
-    const { sellerId } = req.params;
-    if (!mongoose.Types.ObjectId.isValid(sellerId)) {
-      return res.status(400).json({ success: false, error: "Invalid sandbox seller id" });
-    }
-    const sellerExists = await SandboxSeller.exists({ _id: sellerId });
-    if (!sellerExists) return res.status(404).json({ success: false, error: "Sandbox seller not found" });
+    if (!await validateLegacyBuyerRoute(req.params.sellerId, res)) return;
 
     const validation = validateBuyerFields(req.body);
     if (validation.error) return res.status(400).json({ success: false, error: validation.error });
 
-    const existing = await SandboxBuyer.findOne({
-      sellerId,
-      buyerNTNCNIC: validation.fields.buyerNTNCNIC,
-    });
+    const existing = await SandboxBuyer.exists({ buyerNTNCNIC: validation.fields.buyerNTNCNIC });
     if (existing) {
       return res.status(409).json({
         success: false,
-        error: "This sandbox buyer is already saved for the selected seller",
+        error: duplicateSandboxBuyerMessage,
       });
     }
 
     const buyer = await SandboxBuyer.create({
-      sellerId,
       ...validation.fields,
       createdBy: req.user._id,
     });
@@ -235,7 +238,7 @@ export const createSandboxBuyer = async (req, res) => {
     return res.status(duplicate ? 409 : 500).json({
       success: false,
       error: duplicate
-        ? "This sandbox buyer is already saved for the selected seller"
+        ? duplicateSandboxBuyerMessage
         : error.message,
     });
   }
@@ -254,16 +257,11 @@ export const updateSandboxBuyer = async (req, res) => {
     const validation = validateBuyerFields(req.body);
     if (validation.error) return res.status(400).json({ success: false, error: validation.error });
 
-    const duplicate = await SandboxBuyer.exists({
-      _id: { $ne: buyerId },
-      sellerId: buyer.sellerId,
-      buyerNTNCNIC: validation.fields.buyerNTNCNIC,
-    });
-    if (duplicate) {
-      return res.status(409).json({
-        success: false,
-        error: "This sandbox buyer is already saved for the selected seller",
-      });
+    if (buyer.buyerNTNCNIC !== validation.fields.buyerNTNCNIC) {
+      const duplicate = await SandboxBuyer.exists({ buyerNTNCNIC: validation.fields.buyerNTNCNIC });
+      if (duplicate) return res.status(409).json({ success: false, error: duplicateSandboxBuyerMessage });
+      // Use the shared index slot for the new identity, including when a legacy record is edited.
+      buyer.sellerId = undefined;
     }
 
     Object.assign(buyer, validation.fields);
@@ -278,7 +276,7 @@ export const updateSandboxBuyer = async (req, res) => {
     return res.status(duplicate ? 409 : 500).json({
       success: false,
       error: duplicate
-        ? "This sandbox buyer is already saved for the selected seller"
+        ? duplicateSandboxBuyerMessage
         : error.message,
     });
   }

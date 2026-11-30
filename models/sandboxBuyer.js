@@ -5,7 +5,6 @@ const sandboxBuyerSchema = new mongoose.Schema(
     sellerId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "SandboxSeller",
-      required: true,
       index: true,
     },
     buyerNTNCNIC: { type: String, required: true, trim: true },
@@ -23,6 +22,7 @@ const sandboxBuyerSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+// Keep the index compatible with old per-seller records. Shared buyers use the empty seller slot.
 sandboxBuyerSchema.index({ sellerId: 1, buyerNTNCNIC: 1 }, { unique: true });
 
 const SandboxBuyer = mongoose.model("SandboxBuyer", sandboxBuyerSchema);
