@@ -18,7 +18,7 @@ import { login, verify } from "../controller/authControl.js";
 import { updateBuyer, getAllBuyers } from "../controller/buyerController.js";
 import { updateItem, getItems } from "../controller/itemController.js";
 import { updateProfile } from "../controller/userController.js";
-import { createInvoice, publishInvoice } from "../controller/invoice1Controller.js";
+import { createInvoice, getAllInvoices, getDashboardStats, publishInvoice } from "../controller/invoice1Controller.js";
 import { updateSeller } from "../controller/sellerController.js";
 import invoiceRouter from "../routes/invoice1.js";
 
@@ -174,6 +174,30 @@ test("invoice creation cannot forge publication status or upstream receipts", as
   assert.equal(data.fbrResponse, null);
   assert.equal(data.invoiceNumber, undefined);
   assert.equal(invoiceRouter.stack.some((layer) => layer.route?.path?.includes("mark-published")), false);
+});
+
+test("invoice lists respect seller access and dashboard publication counts require a receipt", async () => {
+  const records = [
+    { sellerId: String(sellerId), isPublished: true, invoiceNumber: "test-receipt" },
+    { sellerId: String(otherId), isPublished: true, fbrResponse: { invoiceNumber: "legacy-receipt" } },
+    { sellerId: String(otherId), isPublished: true },
+    { sellerId: String(otherId), isPublished: false, fbrPostPending: true },
+  ];
+  stub(Invoice, "find", (filter) => {
+    const matching = records.filter((record) => !filter.sellerId || record.sellerId === filter.sellerId);
+    return { sort: async () => matching, select: async () => matching };
+  });
+  const admin = { _id: userId, role: "admin" };
+  const adminList = response();
+  await getAllInvoices({ user: admin }, adminList);
+  assert.equal(adminList.body.data.length, 4);
+  const employeeList = response();
+  await getAllInvoices({ user: employee }, employeeList);
+  assert.deepEqual(employeeList.body.data, [records[0]]);
+  const stats = response();
+  await getDashboardStats({ user: admin }, stats);
+  assert.equal(stats.body.data.publishedInvoices, 2);
+  assert.equal(stats.body.data.unpublishedInvoices, 2);
 });
 
 test("publish decrypts server credential and preserves Exempt and optional unregistered NTN", async () => {

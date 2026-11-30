@@ -818,11 +818,13 @@ export const getDashboardStats = async (req, res) => {
     }
 
     const invoices = await Invoice.find(query).select(
-      "items isPublished createdAt invoiceDate amount totalAmount grandTotal"
+      "items isPublished fbrPostPending invoiceNumber fbrResponse.invoiceNumber createdAt invoiceDate amount totalAmount grandTotal"
     );
 
+    const isConfirmed = (invoice) => invoice.isPublished && !invoice.fbrPostPending &&
+      Boolean(invoice.invoiceNumber || invoice.fbrResponse?.invoiceNumber);
     const totalInvoices = invoices.length;
-    const publishedInvoices = invoices.filter((inv) => inv.isPublished).length;
+    const publishedInvoices = invoices.filter(isConfirmed).length;
     const unpublishedInvoices = totalInvoices - publishedInvoices;
     const totalRevenue = invoices.reduce((sum, invoice) => sum + getInvoiceTotal(invoice), 0);
 
@@ -857,7 +859,7 @@ export const getDashboardStats = async (req, res) => {
       const current = monthlyMap.get(monthKey);
       current.revenue += revenue;
       current.total += 1;
-      if (invoice.isPublished) current.published += 1;
+      if (isConfirmed(invoice)) current.published += 1;
     });
 
     const revenueSeries = monthKeys.map((key) => {

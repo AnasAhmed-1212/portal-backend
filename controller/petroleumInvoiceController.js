@@ -53,6 +53,10 @@ export const createPetroleumHandlers = ({ Model = PetroleumInvoice, SellerModel 
         if (req.user.role !== "admin" && req.query.sellerId !== sellerIdOf(req.user)) problem(403, "Access denied for this seller");
         filter.sellerId = req.query.sellerId;
       }
+      if (req.query.status !== undefined) {
+        if (!["published", "unpublished"].includes(req.query.status)) problem(400, "Invalid invoice status");
+        filter.status = req.query.status === "published" ? "published" : { $ne: "published" };
+      }
       const [data, total] = await Promise.all([
         Model.find(filter).select("sellerId payload.buyerBusinessName payload.sellerBusinessName payload.invoiceDate payload.invoiceRefNo payload.items.totalValues status invoiceNumber createdAt updatedAt publishedAt")
           .sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),

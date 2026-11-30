@@ -149,6 +149,39 @@ test("anonymous/disabled users cannot use any petroleum route; an existing token
   assert.equal((await fetch(base, { headers: { Authorization: `Bearer ${token}` } })).status, 200);
 });
 
+test("petroleum status and seller filters apply before pagination and keep seller access scoped", async () => {
+  const calls = [];
+  const Model = {
+    find(filter) {
+      calls.push(["find", filter]);
+      return { select() { return this; }, sort() { return this; }, skip(offset) { calls.push(["offset", offset]); return this; },
+        limit() { return this; }, lean: async () => [] };
+    },
+    async countDocuments(filter) { calls.push(["count", filter]); return 21; },
+  };
+  const { list } = createPetroleumHandlers({ Model });
+  const admin = { _id: userId, role: "admin" };
+  const result = response();
+  await list({ user: admin, query: { sellerId: otherSellerId, status: "published", page: "2" } }, result);
+  const published = { sellerId: otherSellerId, status: "published" };
+  assert.deepEqual(calls, [["find", published], ["offset", 20], ["count", published]]);
+  assert.deepEqual(result.body.pagination, { page: 2, limit: 20, total: 21, pages: 2 });
+
+  calls.length = 0;
+  await list({ user: employee, query: { status: "unpublished" } }, response());
+  const unpublished = { sellerId, status: { $ne: "published" } };
+  assert.deepEqual(calls, [["find", unpublished], ["offset", 0], ["count", unpublished]]);
+
+  calls.length = 0;
+  const denied = response();
+  await list({ user: employee, query: { sellerId: otherSellerId, status: "published" } }, denied);
+  assert.equal(denied.statusCode, 403);
+  const invalid = response();
+  await list({ user: admin, query: { status: ["published"] } }, invalid);
+  assert.equal(invalid.statusCode, 400);
+  assert.equal(calls.length, 0);
+});
+
 test("only admins can grant access, and profile updates cannot grant it", async (t) => {
   const doc = { ...employee, sellerId, canManagePetroleumInvoices: false, async save() {}, toObject() { return { canManagePetroleumInvoices: this.canManagePetroleumInvoices }; } };
   t.mock.method(User, "findById", async () => doc);
