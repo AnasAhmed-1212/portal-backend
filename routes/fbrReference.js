@@ -2,6 +2,7 @@ import express from "express";
 import mongoose from "mongoose";
 import Seller from "../models/seller.js";
 import verifyUser from "../middleWare/authMiddleware.js";
+import { requireAdmin } from "../middleWare/roleMiddleware.js";
 import { decryptToken, tokenContext } from "../security/tokenVault.js";
 
 // Client input can choose only these read-only operations, never an upstream host or arbitrary path.
@@ -19,10 +20,49 @@ const provinceParameters = {
   SroSchedule: "origination_supplier_csv",
 };
 const provinceKey = (name) => String(name ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+const referenceUrl = (path) => new URL(`https://gw.fbr.gov.pk/pdi/${path}`);
+const fetchReference = (fetchImpl, url, token) => fetchImpl(url, {
+  headers: { Authorization: `Bearer ${token}` },
+  signal: AbortSignal.timeout(15000),
+  redirect: "error",
+});
 
 export const createReferenceRouter = ({ fetchImpl = fetch } = {}) => {
   const router = express.Router();
   router.use(verifyUser);
+  router.get("/token-status", requireAdmin, async (req, res) => {
+    const { sellerId } = req.query;
+    if (typeof sellerId !== "string" || !mongoose.Types.ObjectId.isValid(sellerId)) {
+      return res.status(400).json({ success: false, error: "Select a seller" });
+    }
+    const sendStatus = (status) => res.set("Cache-Control", "no-store").json({ success: true, status });
+    try {
+      const seller = await Seller.findById(sellerId).select("+fbrToken");
+      if (!seller) return res.status(404).json({ success: false, error: "Seller not found" });
+      if (!seller.isActive) return sendStatus("seller-inactive");
+      if (!seller.fbrToken) return sendStatus("missing");
+
+      let token;
+      try {
+        token = decryptToken(seller.fbrToken, tokenContext("Seller", seller._id, "fbrToken"));
+      } catch {
+        return sendStatus("unreadable");
+      }
+
+      // Probe FBR's authenticated, read-only reference API.
+      const upstream = await fetchReference(fetchImpl, referenceUrl(endpoints.provinces[0]), token);
+      if ([401, 403].includes(upstream.status)) return sendStatus("rejected");
+      if (!upstream.ok) return sendStatus("unavailable");
+      const body = await upstream.json();
+      const provinces = Array.isArray(body) ? body : body?.data;
+      const valid = Array.isArray(provinces) && provinces.some((province) =>
+        typeof province?.stateProvinceDesc === "string" && province.stateProvinceCode != null
+      );
+      return sendStatus(valid ? "active" : "unavailable");
+    } catch {
+      return sendStatus("unavailable");
+    }
+  });
   router.get("/:operation", async (req, res) => {
     const entry = Object.hasOwn(endpoints, req.params.operation) ? endpoints[req.params.operation] : null;
     if (!entry) return res.status(404).json({ success: false, error: "Unknown reference operation" });
@@ -42,16 +82,11 @@ export const createReferenceRouter = ({ fetchImpl = fetch } = {}) => {
       const seller = await Seller.findById(sellerId).select("+fbrToken");
       if (!seller || !seller.isActive) return res.status(403).json({ success: false, error: "Active seller required" });
       const token = decryptToken(seller.fbrToken, tokenContext("Seller", seller._id, "fbrToken"));
-      const fetchReference = (url) => fetchImpl(url, {
-        headers: { Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(15000),
-        redirect: "error",
-      });
-      const url = new URL(`https://gw.fbr.gov.pk/pdi/${path}`);
+      const url = referenceUrl(path);
       for (const key of allowed) if (req.query[key] !== undefined) url.searchParams.set(key, req.query[key]);
       const provinceParameter = provinceParameters[req.params.operation];
       if (provinceParameter) {
-        const response = await fetchReference(new URL("https://gw.fbr.gov.pk/pdi/v1/provinces"));
+        const response = await fetchReference(fetchImpl, referenceUrl(endpoints.provinces[0]), token);
         if (!response.ok) return res.status(502).json({ success: false, error: "FBR province lookup failed" });
         const body = await response.json();
         const provinces = Array.isArray(body) ? body : body?.data;
@@ -64,7 +99,7 @@ export const createReferenceRouter = ({ fetchImpl = fetch } = {}) => {
         }
         url.searchParams.set(provinceParameter, code);
       }
-      const upstream = await fetchReference(url);
+      const upstream = await fetchReference(fetchImpl, url, token);
       if (!upstream.ok) return res.status(502).json({ success: false, error: "FBR reference request failed" });
       const body = await upstream.json();
       // Do not forward upstream headers, credentials, or arbitrary diagnostic objects.

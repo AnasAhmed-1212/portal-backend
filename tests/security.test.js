@@ -404,3 +404,52 @@ test("authenticated reference proxy enforces seller scope, fixed destinations an
   assert.equal((await fetch(`${base}/SroSchedule?sellerId=${sellerId}&rate_id=1`, { headers })).status, 200);
   assert.equal(calls, 6);
 });
+
+test("only admins can check a seller token and FBR failure is distinct from rejection", async (t) => {
+  let currentUser = employee;
+  let seller = { _id: sellerId, isActive: true, fbrToken: encryptToken(secret, context) };
+  let upstreamStatus = 200;
+  let upstreamData = [{ stateProvinceCode: 8, stateProvinceDesc: "Sindh" }];
+  let calls = 0;
+  stub(User, "findById", () => ({ select() { return this; }, populate: async () => currentUser }));
+  stub(Seller, "findById", () => ({ select: async () => seller }));
+  const app = express();
+  app.use("/reference", createReferenceRouter({ fetchImpl: async (url, options) => {
+    calls += 1;
+    assert.equal(url.href, "https://gw.fbr.gov.pk/pdi/v1/provinces");
+    assert.equal(options.headers.Authorization, `Bearer ${secret}`);
+    return { ok: upstreamStatus === 200, status: upstreamStatus, json: async () => upstreamData };
+  } }));
+  const instance = await new Promise((resolve) => {
+    const running = app.listen(0, "127.0.0.1", () => resolve(running));
+  });
+  t.after(() => new Promise((resolve) => instance.close(resolve)));
+  const url = `http://127.0.0.1:${instance.address().port}/reference/token-status?sellerId=${sellerId}`;
+  const headers = { Authorization: `Bearer ${jwt.sign({ _id: userId }, process.env.JWT_KEY)}` };
+  assert.equal((await fetch(url)).status, 401);
+  assert.equal((await fetch(url, { headers })).status, 403);
+  assert.equal(calls, 0);
+
+  currentUser = { ...employee, role: "admin" };
+  async function expectStatus(status) {
+    const response = await fetch(url, { headers });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await response.json(), { success: true, status });
+  }
+  await expectStatus("active");
+  upstreamStatus = 401;
+  await expectStatus("rejected");
+  upstreamStatus = 503;
+  await expectStatus("unavailable");
+  upstreamStatus = 200;
+  upstreamData = { error: secret };
+  await expectStatus("unavailable");
+  seller = { ...seller, fbrToken: null };
+  await expectStatus("missing");
+  seller = { ...seller, fbrToken: "invalid-envelope" };
+  await expectStatus("unreadable");
+  seller = { ...seller, isActive: false };
+  await expectStatus("seller-inactive");
+  assert.equal(calls, 4);
+});
