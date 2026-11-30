@@ -3,7 +3,7 @@ import mongoose from "mongoose";
 const { Schema } = mongoose;
 
 const BuyerSchema = new Schema({
-  // Multi-tenancy: Link to seller
+  // Multi-tenancy: Link to seller added
   sellerId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Seller',
