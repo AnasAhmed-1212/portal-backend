@@ -1,4 +1,4 @@
-import fbrReferenceRouter from "./routes/fbrReference.js";
+import fbrReferenceRouter, { createReferenceRouter } from "./routes/fbrReference.js";
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
@@ -83,6 +83,7 @@ app.use("/api/items", itemRoutes);
 app.use("/api/seller", sellerRoutes);
 app.use("/api/user", userRouter);
 app.use("/api/create", invoiceRouters);
+app.use("/api/sandbox/reference", createReferenceRouter({ sandbox: true }));
 app.use("/api/sandbox", sandboxRouter);
 app.use("/api/petroleum-invoices", petroleumInvoiceRouter);
 

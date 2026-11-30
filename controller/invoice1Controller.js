@@ -4,6 +4,7 @@ import Invoice from "../models/invoice1.js";
 import Seller from "../models/seller.js";
 import mongoose from "mongoose";
 import { inspectFbrInvoiceResponse } from "../services/fbrInvoiceResponse.js";
+import { calculateLineTax, cleanFbrText as toCleanStringValue, roundMoney, toFbrProductDescription } from "../services/fbrInvoiceFields.js";
 
 const FBR_API_BASE_URL = String(
   process.env.FBR_API_BASE_URL || "https://gw.fbr.gov.pk/di_data/v1/di"
@@ -13,19 +14,6 @@ const FBR_PRODUCTION_POST_ENDPOINT = `${FBR_API_BASE_URL}/postinvoicedata`;
 const FBR_TRANSIENT_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
 const editableInvoice = { isPublished: { $ne: true }, fbrPostPending: { $ne: true } };
 const pendingMessage = "FBR publication is awaiting confirmation. Ask your administrator to reconcile this invoice in FBR/IRIS.";
-
-const roundMoney = (value) => Math.round((value + Number.EPSILON * Math.abs(value)) * 100) / 100;
-
-const calculateLineTax = (item) => {
-  if (item.rate === "Exempt") return 0;
-  if (/^3rd schedule goods$/i.test(item.saleType)) return null;
-  const percentage = /^(\d+(?:\.\d+)?)%$/.exec(item.rate);
-  if (percentage) return roundMoney(item.valueSalesExcludingST * Number(percentage[1]) / 100);
-  const combined = /^(\d+(?:\.\d+)?)% along with rupees (\d+(?:\.\d+)?) per kilogram$/i.exec(item.rate);
-  if (combined) return roundMoney(item.valueSalesExcludingST * Number(combined[1]) / 100 + item.quantity * Number(combined[2]));
-  const perUnit = /^(?:rs\.?\s*|rupees\s+)(\d+(?:\.\d+)?)\s*(?:per\s+|\/\s*)(?:unit|kilogram|kg)$/i.exec(item.rate);
-  return perUnit ? roundMoney(item.quantity * Number(perUnit[1])) : null;
-};
 
 const getUserSellerId = (user) => user?.sellerId?._id?.toString?.() || user?.sellerId?.toString?.() || null;
 
@@ -49,18 +37,6 @@ const toStringValue = (value, fallback = "") => {
   if (value === undefined || value === null) return fallback;
   return String(value);
 };
-
-const toCleanStringValue = (value, fallback = "") =>
-  toStringValue(value, fallback)
-    .replace(/[\u0000-\u001F\u007F]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-
-// FBR validation rejects escaped double quotes in product descriptions.
-const toFbrProductDescription = (value) => toCleanStringValue(value)
-  .replace(/(\d)"/g, "$1 inch")
-  .replaceAll('"', "")
-  .trim();
 
 const toPetroleumLevyNumber = (value, fallback = Number.NaN) => {
   // Backward compatibility for invoices saved before this field became numeric.

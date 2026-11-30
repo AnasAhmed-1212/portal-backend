@@ -4,26 +4,15 @@ import mongoose from "mongoose";
 import SandboxBuyer from "../models/sandboxBuyer.js";
 import SandboxSeller from "../models/sandboxSeller.js";
 import { getSandboxScenario, sandboxScenarios } from "../config/sandboxScenarios.js";
+import { sandboxScenarioProfiles } from "../config/sandboxScenarioProfiles.js";
 import { inspectFbrInvoiceResponse } from "../services/fbrInvoiceResponse.js";
+import { buildSandboxPayload, isRegistrationNumber, normalizeRegistrationNumber, SandboxInvoiceError } from "../services/sandboxInvoice.js";
 
 const SANDBOX_ENDPOINTS = {
   validate: "https://gw.fbr.gov.pk/di_data/v1/di/validateinvoicedata_sb",
   post: "https://gw.fbr.gov.pk/di_data/v1/di/postinvoicedata_sb",
 };
 
-const normalizeRegistrationNumber = (value) => {
-  const compactValue = String(value || "").trim().replace(/[\s-]/g, "").toUpperCase();
-
-  // An FBR NTN may be a letter followed by six digits (for example, D389505).
-  // Preserve that format instead of stripping the alphabetic prefix.
-  if (/^[A-Z]\d{6}$/.test(compactValue)) return compactValue;
-
-  return compactValue.replace(/\D/g, "");
-};
-const toNumber = (value, fallback = 0) => {
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : fallback;
-};
 const cleanToken = (value) =>
   String(value || "")
     .trim()
@@ -59,6 +48,7 @@ const serializeSeller = (seller) => ({
 
 const validateSellerFields = (body) => {
   const sellerNTNCNIC = normalizeRegistrationNumber(body.sellerNTNCNIC);
+  if (!isRegistrationNumber(sellerNTNCNIC)) return { error: "Enter a valid seller NTN/CNIC" };
 
   const fields = {
     sellerNTNCNIC,
@@ -74,7 +64,7 @@ const validateSellerFields = (body) => {
 
 const validateBuyerFields = (body) => {
   const buyerNTNCNIC = normalizeRegistrationNumber(body.buyerNTNCNIC);
-  if (!/^(?:\d{7}|\d{13}|[A-Z]\d{6})$/.test(buyerNTNCNIC)) {
+  if (!isRegistrationNumber(buyerNTNCNIC)) {
     return { error: "Sandbox buyer NTN/CNIC must contain 7 digits, 13 digits, or a letter followed by 6 digits" };
   }
 
@@ -96,7 +86,7 @@ const validateBuyerFields = (body) => {
 };
 
 export const getSandboxScenarios = async (_req, res) =>
-  res.status(200).json({ success: true, data: sandboxScenarios });
+  res.status(200).json({ success: true, data: sandboxScenarios, profiles: sandboxScenarioProfiles });
 
 export const getSandboxSellers = async (_req, res) => {
   const sellers = await SandboxSeller.find()
@@ -293,56 +283,53 @@ export const deleteSandboxBuyer = async (req, res) => {
   return res.status(200).json({ success: true, message: "Sandbox buyer removed" });
 };
 
-const buildSandboxPayload = (seller, scenarioConfig, buyer, item) => ({
-  invoiceType: "Sale Invoice",
-  invoiceDate: new Date().toISOString().slice(0, 10),
-  sellerNTNCNIC: normalizeRegistrationNumber(seller.sellerNTNCNIC),
-  sellerBusinessName: seller.sellerBusinessName,
-  sellerProvince: seller.sellerProvince,
-  sellerAddress: seller.sellerAddress,
-  buyerNTNCNIC: normalizeRegistrationNumber(buyer.buyerNTNCNIC),
-  buyerBusinessName: String(buyer.buyerBusinessName || "").trim(),
-  buyerProvince: String(buyer.buyerProvince || "").trim(),
-  buyerAddress: String(buyer.buyerAddress || "").trim(),
-  buyerRegistrationType: buyer.buyerRegistrationType || scenarioConfig.buyerRegistrationType,
-  invoiceRefNo: String(buyer.invoiceRefNo || ""),
-  scenarioId: scenarioConfig.id,
-  items: [
-    {
-      hsCode: String(item.hsCode || ""),
-      productDescription: String(item.productDescription || ""),
-      rate: String(item.rate || ""),
-      uoM: String(item.uoM || ""),
-      quantity: toNumber(item.quantity),
-      totalValues: toNumber(item.totalValues),
-      valueSalesExcludingST: toNumber(item.valueSalesExcludingST),
-      fixedNotifiedValueOrRetailPrice: toNumber(item.fixedNotifiedValueOrRetailPrice),
-      salesTaxApplicable: toNumber(item.salesTaxApplicable),
-      salesTaxWithheldAtSource: toNumber(item.salesTaxWithheldAtSource),
-      ...(item.extraTax === "" || item.extraTax == null ? {} : { extraTax: toNumber(item.extraTax) }),
-      furtherTax: toNumber(item.furtherTax),
-      sroScheduleNo: String(item.sroScheduleNo || ""),
-      fedPayable: toNumber(item.fedPayable),
-      discount: toNumber(item.discount),
-      saleType: String(item.saleType || ""),
-      sroItemSerialNo: String(item.sroItemSerialNo || ""),
-      ...(String(item.saleType || "").trim().toLowerCase() === "petroleum products"
-        ? { petroleumLevyOn: toNumber(item.petroleumLevyOn, Number.NaN) }
-        : {}),
-    },
-  ],
-});
+const gatewayUnavailable = (response, body) =>
+  response.status >= 500 && !body?.Code && !body?.code && !body?.validationResponse;
+
+const scenarioRejection = (scenarioId, response, error) => {
+  const validation = response?.validationResponse;
+  const items = Array.isArray(validation?.invoiceStatuses) ? validation.invoiceStatuses : [];
+  const codes = [validation?.errorCode, ...items.map((status) => status?.errorCode)];
+  if (scenarioId === "SN011" && codes.includes("0203")) {
+    return `${error}. Check whether IRIS lists SN011 for this seller's Steel profile.`;
+  }
+  if (scenarioId === "SN025" && codes.includes("0093")) {
+    return `${error} Use a seller whose registered Pharmaceuticals activity is eligible for SN025 in IRIS.`;
+  }
+  return error;
+};
+
+const requestSandboxInvoice = async (action, payload, token) => {
+  const signal = AbortSignal.timeout(30000);
+  const send = () => fetch(SANDBOX_ENDPOINTS[action], {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    redirect: "error",
+    signal,
+  });
+  let response = await send();
+  let body = await parseResponseBody(response);
+  if (action === "validate" && [502, 503, 504].includes(response.status) && gatewayUnavailable(response, body)) {
+    response = await send();
+    body = await parseResponseBody(response);
+  }
+  return { response, body };
+};
 
 export const runSandboxScenario = async (req, res) => {
+  let phase = "validate";
   try {
     const { sellerId, scenarioId, action = "validate", buyer = {}, item = {} } = req.body;
     if (!mongoose.Types.ObjectId.isValid(sellerId)) {
       return res.status(400).json({ success: false, error: "Invalid sandbox seller id" });
     }
 
-    const scenarioConfig = getSandboxScenario(scenarioId);
-    if (!scenarioConfig) return res.status(400).json({ success: false, error: "Invalid sandbox scenario" });
-    if (!SANDBOX_ENDPOINTS[action]) return res.status(400).json({ success: false, error: "Invalid sandbox action" });
+    const scenario = getSandboxScenario(scenarioId);
+    if (!scenario) return res.status(400).json({ success: false, error: "Invalid sandbox scenario" });
+    if (action !== "validate" && action !== "post") {
+      return res.status(400).json({ success: false, error: "Invalid sandbox action" });
+    }
 
     const seller = await SandboxSeller.findById(sellerId).select("+sandboxToken");
     if (!seller) return res.status(404).json({ success: false, error: "Sandbox seller not found" });
@@ -350,66 +337,67 @@ export const runSandboxScenario = async (req, res) => {
       return res.status(400).json({ success: false, error: "Assign the sandbox seller and token before running scenarios" });
     }
 
-    const payload = buildSandboxPayload(seller, scenarioConfig, buyer, { ...scenarioConfig.item, ...item });
-    if (!/^(?:\d{7}|\d{13}|[A-Z]\d{6})$/.test(payload.buyerNTNCNIC)) {
-      return res.status(400).json({ success: false, error: "Buyer NTN/CNIC must contain 7 digits, 13 digits, or a letter followed by 6 digits" });
-    }
-    if (
-      payload.items[0].saleType.trim().toLowerCase() === "petroleum products" &&
-      (!Number.isFinite(payload.items[0].petroleumLevyOn) || payload.items[0].petroleumLevyOn < 0)
-    ) {
-      return res.status(400).json({ success: false, error: "Petroleum Levy On must be a non-negative number for Petroleum Products" });
+    const payload = buildSandboxPayload(seller, scenario, buyer ?? {}, item);
+    const token = decryptToken(seller.sandboxToken, tokenContext("SandboxSeller", seller._id, "sandboxToken"));
+    let { response, body } = await requestSandboxInvoice(phase, payload, token);
+    let result = inspectFbrInvoiceResponse(response.ok, body);
+    const validatedAt = result.valid ? new Date() : null;
+    if (action === "post" && result.valid) {
+      phase = "post";
+      ({ response, body } = await requestSandboxInvoice(phase, payload, token));
+      result = inspectFbrInvoiceResponse(response.ok, body, true);
     }
 
-    const fbrResponse = await fetch(SANDBOX_ENDPOINTS[action], {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${decryptToken(seller.sandboxToken, tokenContext("SandboxSeller", seller._id, "sandboxToken"))}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(30000),
-    });
-    const responseBody = await parseResponseBody(fbrResponse);
+    const exchange = { phase, fbrHttpStatus: response.status, requestPayload: payload, fbrResponse: body };
+    if (gatewayUnavailable(response, body)) {
+      return res.status(502).json({
+        success: false,
+        ...exchange,
+        error: phase === "validate"
+          ? "FBR Sandbox validation is temporarily unavailable. Try validation again."
+          : "FBR Sandbox did not confirm publication. Check the invoice in IRIS before publishing again.",
+      });
+    }
+    if ([401, 403].includes(response.status)) {
+      return res.status(422).json({
+        success: false,
+        ...exchange,
+        error: "FBR rejected the Sandbox credentials. Check the seller's Sandbox token and IP whitelisting in IRIS.",
+      });
+    }
 
-    const resultStatus = inspectFbrInvoiceResponse(fbrResponse.ok, responseBody, action === "post");
-    const accepted = resultStatus.valid;
     const index = seller.scenarioResults.findIndex((entry) => entry.scenarioId === scenarioId);
-    const previousResult = index >= 0 ? seller.scenarioResults[index] : null;
-    const status = accepted
-      ? action === "post"
-        ? "Cleared"
-        : previousResult?.status === "Cleared"
-          ? "Cleared"
-          : "Valid"
-      : "Failed";
-    const now = new Date();
-    const result = {
+    const previous = seller.scenarioResults[index];
+    const cleared = phase === "post" && result.valid;
+    const status = cleared || previous?.status === "Cleared" ? "Cleared" : result.valid ? "Valid" : "Failed";
+    const storedResult = {
       scenarioId,
       status,
-      lastResponse: responseBody,
-      validatedAt: accepted && action === "validate" ? now : previousResult?.validatedAt || null,
-      clearedAt: accepted && action === "post" ? now : previousResult?.clearedAt || null,
+      lastResponse: body,
+      validatedAt: validatedAt ?? previous?.validatedAt ?? null,
+      clearedAt: cleared ? new Date() : previous?.clearedAt ?? null,
     };
 
-    if (index >= 0) seller.scenarioResults[index] = result;
-    else seller.scenarioResults.push(result);
+    if (index >= 0) seller.scenarioResults[index] = storedResult;
+    else seller.scenarioResults.push(storedResult);
     await seller.save();
 
-    return res.status(accepted ? 200 : 422).json({
-      success: accepted,
+    return res.status(result.valid ? 200 : 422).json({
+      success: result.valid,
       status,
       sellerAssigned: seller.isAssigned,
-      fbrHttpStatus: fbrResponse.status,
-      requestPayload: payload,
-      fbrResponse: responseBody,
-      error: accepted ? undefined : resultStatus.error,
+      ...exchange,
+      error: result.valid ? undefined : scenarioRejection(scenarioId, body, result.error),
     });
   } catch (error) {
+    if (error instanceof SandboxInvoiceError) return res.status(400).json({ success: false, error: error.message });
     const timedOut = error.name === "TimeoutError" || error.name === "AbortError";
+    const errorMessage = phase === "post"
+      ? "FBR Sandbox did not confirm publication. Check the invoice in IRIS before publishing again."
+      : timedOut ? "FBR Sandbox validation timed out" : "Sandbox request failed";
     return res.status(timedOut ? 504 : 500).json({
       success: false,
-      error: timedOut ? "FBR sandbox request timed out" : error.message || "Sandbox request failed",
+      error: errorMessage,
     });
   }
 };

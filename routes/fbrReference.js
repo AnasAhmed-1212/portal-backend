@@ -1,6 +1,7 @@
 import express from "express";
 import mongoose from "mongoose";
 import Seller from "../models/seller.js";
+import SandboxSeller from "../models/sandboxSeller.js";
 import verifyUser from "../middleWare/authMiddleware.js";
 import { requireAdmin } from "../middleWare/roleMiddleware.js";
 import { decryptToken, tokenContext } from "../security/tokenVault.js";
@@ -19,7 +20,9 @@ const provinceParameters = {
   SaleTypeToRate: "originationSupplier",
   SroSchedule: "origination_supplier_csv",
 };
-const provinceKey = (name) => String(name ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+const provinceKey = (name) => String(name ?? "").toLowerCase()
+  .replace(/[^a-z0-9]/g, "")
+  .replace(/^islamabad(?:capitalterritory)?$/, "capitalterritory");
 const referenceUrl = (path) => new URL(`https://gw.fbr.gov.pk/pdi/${path}`);
 const fetchReference = (fetchImpl, url, token) => fetchImpl(url, {
   headers: { Authorization: `Bearer ${token}` },
@@ -27,10 +30,19 @@ const fetchReference = (fetchImpl, url, token) => fetchImpl(url, {
   redirect: "error",
 });
 
-export const createReferenceRouter = ({ fetchImpl = fetch } = {}) => {
+export const createReferenceRouter = ({ fetchImpl = fetch, sandbox = false } = {}) => {
   const router = express.Router();
   router.use(verifyUser);
-  router.get("/token-status", requireAdmin, async (req, res) => {
+  if (sandbox) router.use(requireAdmin);
+
+  const loadReference = async (url, token) => {
+    const response = await fetchReference(fetchImpl, url, token);
+    if (!sandbox || ![502, 503, 504].includes(response.status)) return response;
+    await response.body?.cancel();
+    return fetchReference(fetchImpl, url, token);
+  };
+
+  const checkTokenStatus = async (req, res) => {
     const { sellerId } = req.query;
     if (typeof sellerId !== "string" || !mongoose.Types.ObjectId.isValid(sellerId)) {
       return res.status(400).json({ success: false, error: "Select a seller" });
@@ -62,7 +74,8 @@ export const createReferenceRouter = ({ fetchImpl = fetch } = {}) => {
     } catch {
       return sendStatus("unavailable");
     }
-  });
+  };
+  if (!sandbox) router.get("/token-status", requireAdmin, checkTokenStatus);
   router.get("/:operation", async (req, res) => {
     const entry = Object.hasOwn(endpoints, req.params.operation) ? endpoints[req.params.operation] : null;
     if (!entry) return res.status(404).json({ success: false, error: "Unknown reference operation" });
@@ -79,14 +92,18 @@ export const createReferenceRouter = ({ fetchImpl = fetch } = {}) => {
       return res.status(403).json({ success: false, error: "Access denied" });
     }
     try {
-      const seller = await Seller.findById(sellerId).select("+fbrToken");
-      if (!seller || !seller.isActive) return res.status(403).json({ success: false, error: "Active seller required" });
-      const token = decryptToken(seller.fbrToken, tokenContext("Seller", seller._id, "fbrToken"));
+      const tokenField = sandbox ? "sandboxToken" : "fbrToken";
+      const sellerModel = sandbox ? SandboxSeller : Seller;
+      const seller = await sellerModel.findById(sellerId).select(`+${tokenField}`);
+      if (!seller?.[sandbox ? "isAssigned" : "isActive"]) {
+        return res.status(403).json({ success: false, error: sandbox ? "Assign a sandbox seller first" : "Active seller required" });
+      }
+      const token = decryptToken(seller[tokenField], tokenContext(sellerModel.modelName, seller._id, tokenField));
       const url = referenceUrl(path);
       for (const key of allowed) if (req.query[key] !== undefined) url.searchParams.set(key, req.query[key]);
       const provinceParameter = provinceParameters[req.params.operation];
       if (provinceParameter) {
-        const response = await fetchReference(fetchImpl, referenceUrl(endpoints.provinces[0]), token);
+        const response = await loadReference(referenceUrl(endpoints.provinces[0]), token);
         if (!response.ok) return res.status(502).json({ success: false, error: "FBR province lookup failed" });
         const body = await response.json();
         const provinces = Array.isArray(body) ? body : body?.data;
@@ -99,7 +116,7 @@ export const createReferenceRouter = ({ fetchImpl = fetch } = {}) => {
         }
         url.searchParams.set(provinceParameter, code);
       }
-      const upstream = await fetchReference(fetchImpl, url, token);
+      const upstream = await loadReference(url, token);
       if (!upstream.ok) return res.status(502).json({ success: false, error: "FBR reference request failed" });
       const body = await upstream.json();
       // Do not forward upstream headers, credentials, or arbitrary diagnostic objects.
