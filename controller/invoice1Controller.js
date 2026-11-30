@@ -56,6 +56,12 @@ const toCleanStringValue = (value, fallback = "") =>
     .replace(/\s+/g, " ")
     .trim();
 
+// FBR validation rejects escaped double quotes in product descriptions.
+const toFbrProductDescription = (value) => toCleanStringValue(value)
+  .replace(/(\d)"/g, "$1 inch")
+  .replaceAll('"', "")
+  .trim();
+
 const toPetroleumLevyNumber = (value, fallback = Number.NaN) => {
   // Backward compatibility for invoices saved before this field became numeric.
   if (String(value ?? "").trim().toLowerCase() === "no levy") return 0;
@@ -318,17 +324,19 @@ const validateFbrPayloadPattern = (payload) => {
 const buildFbrItem = (item) => {
   const valueSalesExcludingST = toNumber(item.valueSalesExcludingST, 0);
   const salesTaxApplicable = toNumber(item.salesTaxApplicable, 0);
-  const extraTax = item.extraTax === "" || item.extraTax == null ? undefined : Number(item.extraTax);
+  const saleType = toCleanStringValue(item.saleType, "");
+  // FBR expects a numeric zero for blank extra tax on standard-rate goods.
+  const defaultExtraTax = saleType.toLowerCase() === "goods at standard rate (default)" ? 0 : undefined;
+  const extraTax = item.extraTax === "" || item.extraTax == null ? defaultExtraTax : Number(item.extraTax);
   const furtherTax = toNumber(item.furtherTax, 0);
   const fedPayable = toNumber(item.fedPayable, 0);
-  const saleType = toCleanStringValue(item.saleType, "");
   const calculatedTotal =
     roundMoney(valueSalesExcludingST + salesTaxApplicable + (extraTax ?? 0) + furtherTax + fedPayable);
   const storedTotal = toNumber(item.totalValues, calculatedTotal);
 
   return {
     hsCode: toCleanStringValue(item.hsCode, ""),
-    productDescription: toCleanStringValue(item.productDescription, ""),
+    productDescription: toFbrProductDescription(item.productDescription),
     rate: toRateString(item.rate),
     uoM: toStringValue(item.uoM).trim(),
     quantity: toNumber(item.quantity, 0),

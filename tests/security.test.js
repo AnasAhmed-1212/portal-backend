@@ -249,6 +249,38 @@ test("ordinary invoices stop on tax mismatches, Code 03 and invalid line status"
   assert.equal(invoice.isPublished, false);
 });
 
+test("multi-item standard invoices send FBR-compatible descriptions and numeric extra tax", async () => {
+  const invoice = mockOrdinaryInvoice();
+  const sourceDescriptions = ['Tags 2" x 4"', 'Laminated board 1/2"', "Web fabric", 'Cordless fan "Model A"'];
+  invoice.items = sourceDescriptions.map((productDescription, index) => ({
+    hsCode: "4802.6200", productDescription, rate: "18%", uoM: "KG",
+    quantity: 1, valueSalesExcludingST: 100, salesTaxApplicable: 18,
+    totalValues: index === 3 ? 123 : 118, extraTax: index === 3 ? 5 : "",
+    saleType: "Goods at standard rate (default)",
+  }));
+
+  const payloads = [];
+  stub(Invoice, "findOneAndUpdate", async (_filter, update) => Object.assign(invoice, update.$set));
+  stub(mongoose.model("AuditEvent"), "create", async () => ({}));
+  stub(globalThis, "fetch", async (url, options) => {
+    payloads.push(JSON.parse(options.body));
+    const body = { validationResponse: { statusCode: "00", status: "Valid" } };
+    if (url.endsWith("/postinvoicedata")) body.invoiceNumber = "test-receipt";
+    return { ok: true, status: 200, text: async () => JSON.stringify(body) };
+  });
+
+  const res = response();
+  await publishInvoice({ user: employee, params: { id: String(invoice._id) } }, res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(payloads.length, 2);
+  assert.deepEqual(payloads[0], payloads[1]);
+  assert.deepEqual(payloads[0].items.map((item) => item.productDescription), [
+    "Tags 2 inch x 4 inch", "Laminated board 1/2 inch", "Web fabric", "Cordless fan Model A",
+  ]);
+  assert.deepEqual(payloads[0].items.map((item) => item.extraTax), [0, 0, 0, 5]);
+  assert.deepEqual(invoice.items.map((item) => item.productDescription), sourceDescriptions);
+});
+
 test("ordinary invoices block duplicate posts and keep incomplete receipts awaiting confirmation", async () => {
   const invoice = mockOrdinaryInvoice();
   const sent = [];
