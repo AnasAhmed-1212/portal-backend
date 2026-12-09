@@ -17,7 +17,9 @@ const registration = (value, name, required = true) => {
   return result;
 };
 
-export const normalizePetroleumPayload = (input, seller) => {
+const levyOptions = ["No Levy", "Quantity", "Value"];
+
+export const normalizePetroleumPayload = (input, seller, { requireLevy = false } = {}) => {
   if (!input || typeof input !== "object" || Array.isArray(input)) fail("Upload one invoice JSON object");
   const sellerNTNCNIC = registration(seller.sellerNTNCNIC, "Seller NTN/CNIC");
   if (input.sellerNTNCNIC !== undefined && registration(input.sellerNTNCNIC, "sellerNTNCNIC") !== sellerNTNCNIC) fail("The uploaded seller NTN/CNIC does not match the selected seller");
@@ -49,8 +51,20 @@ export const normalizePetroleumPayload = (input, seller) => {
       saleType: "Petroleum Products",
     };
     for (const key of ["fixedNotifiedValueOrRetailPrice", "salesTaxWithheldAtSource", "furtherTax", "fedPayable", "discount"]) result[key] = number(item[key], `${prefix} ${key}`, true);
-    // Optional extension supported by the existing portal; never invent it for imported invoices.
-    if (item.petroleumLevyOn !== undefined && item.petroleumLevyOn !== "") result.petroleumLevyOn = number(item.petroleumLevyOn, `${prefix} petroleum levy`);
+    const levy = item.petroleumLevyOn;
+    const levyText = typeof levy === "string" ? levy.trim().toLowerCase() : "";
+    const levyOption = levyOptions.find((option) => option.toLowerCase() === levyText);
+    if (requireLevy && (!levyOption || levy !== levyOption)) {
+      fail(`${prefix}: choose No Levy, Quantity, or Value for Petroleum levy on, then save the invoice.`);
+    }
+    if (levyOption) {
+      result.petroleumLevyOn = levyOption;
+    } else if (typeof levy === "number") {
+      // Preserve legacy draft values until the invoice owner confirms the levy basis.
+      result.petroleumLevyOn = number(levy, `${prefix} petroleum levy`);
+    } else if (levy != null && (typeof levy !== "string" || levyText)) {
+      fail(`${prefix}: Petroleum levy on must be No Levy, Quantity, or Value.`);
+    }
     return result;
   });
   return {

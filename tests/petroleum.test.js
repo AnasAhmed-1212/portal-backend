@@ -39,6 +39,7 @@ const req = (body = {}) => ({ user: employee, params: { id }, body, query: {} })
 
 function harness(requestFbr) {
   const state = { _id: id, sellerId, createdBy: userId, status: "draft", payload: normalizePetroleumPayload(sample(), seller), updatedAt: new Date(1000) };
+  state.payload.items[0].petroleumLevyOn = "No Levy";
   let clock = 1000;
   const matches = (filter) => Object.entries(filter).every(([key, value]) => key === "updatedAt" ? new Date(state[key]).getTime() === new Date(value).getTime() : String(state[key]) === String(value));
   const Model = {
@@ -86,18 +87,43 @@ test("petroleum payload rejects wrong sellers, non-petroleum items, bad dates an
     (p) => { p.sellerNTNCNIC = "1111111"; }, (p) => { p.items[0].saleType = "Other"; },
     (p) => { p.invoiceDate = "2026-02-30"; }, (p) => { p.items[0].quantity = 0; },
     (p) => { p.items[0].salesTaxApplicable = -1; }, (p) => { p.items[0].totalValues = "132"; },
-    (p) => { p.items = []; }, (p) => { p.scenarioId = "SN001"; }, (p) => { p.items[0].petroleumLevyOn = "no levy"; },
+    (p) => { p.items = []; }, (p) => { p.scenarioId = "SN001"; }, (p) => { p.items[0].petroleumLevyOn = "unknown basis"; },
   ]) { const p = sample(); mutate(p); assert.throws(() => normalizePetroleumPayload(p, seller)); }
   const p = sample(); p.invoiceType = "Debit Note"; p.invoiceRefNo = "";
   assert.throws(() => normalizePetroleumPayload(p, seller), /reference/);
 });
 
-test("registered buyers require NTN; unregistered NTN and petroleum levy remain optional", () => {
+test("registered buyers require NTN; unregistered NTN is optional", () => {
   const p = sample(); p.buyerNTNCNIC = ""; p.items[0].extraTax = "";
   assert.equal(normalizePetroleumPayload(p, seller).buyerNTNCNIC, "");
   assert.equal(normalizePetroleumPayload(p, seller).items[0].extraTax, "");
   p.buyerRegistrationType = "Registered";
   assert.throws(() => normalizePetroleumPayload(p, seller), /NTN/);
+});
+
+test("petroleum drafts normalize levy labels and require a selection for every line before calling FBR", async () => {
+  const input = sample();
+  input.items = [" no levy ", "quantity", "Value"].map((petroleumLevyOn) => ({ ...input.items[0], petroleumLevyOn }));
+  const { state, handlers } = harness(async (operation, _token, payload) => {
+    assert.equal(operation, "validate");
+    assert.deepEqual(payload.items.map((item) => item.petroleumLevyOn), ["No Levy", "Quantity", "Value"]);
+    return { valid: true, body: validBody() };
+  });
+  const draft = normalizePetroleumPayload(input, seller);
+  for (const petroleumLevyOn of [undefined, 0, 123]) {
+    state.payload = { ...draft, items: draft.items.map((item, index) => index === 1 ? { ...item, petroleumLevyOn } : item) };
+    for (const operation of ["validate", "publish"]) {
+      const res = response();
+      await handlers[operation](req(), res);
+      assert.equal(res.statusCode, 400);
+      assert.match(res.body.error, /Item 2.*Petroleum levy on/);
+      assert.equal(state.status, "draft");
+    }
+  }
+  state.payload = draft;
+  const res = response();
+  await handlers.validate(req(), res);
+  assert.equal(res.statusCode, 200);
 });
 
 test("FBR success requires explicit valid status, valid item statuses and a receipt for publication", () => {
@@ -114,6 +140,7 @@ test("FBR success requires explicit valid status, valid item statuses and a rece
 
 test("the FBR client uses production endpoints, exact payloads and server credentials without retries", async () => {
   const payload = normalizePetroleumPayload(sample(), seller);
+  payload.items[0].petroleumLevyOn = "No Levy";
   for (const operation of ["validate", "publish"]) {
     let calls = 0;
     const result = await requestPetroleumFbr(operation, "test-secret", payload, async (url, options) => {

@@ -99,7 +99,7 @@ export const createPetroleumHandlers = ({ Model = PetroleumInvoice, SellerModel 
       if (invoice.status !== "draft") problem(409, "Only drafts can be validated");
       const seller = await loadSeller(req, invoice.sellerId, true);
       // Keep the saved seller snapshot, but reject an identity change before using its credential.
-      normalizePetroleumPayload(invoice.payload, seller);
+      normalizePetroleumPayload(invoice.payload, seller, { requireLevy: true });
       let result;
       try { result = await requestFbr("validate", getToken(seller), invoice.payload); }
       catch (error) { if (error.status) throw error; problem(502, "FBR validation could not be reached. The invoice has not been submitted."); }
@@ -113,7 +113,7 @@ export const createPetroleumHandlers = ({ Model = PetroleumInvoice, SellerModel 
       checkVersion(req, invoice);
       if (invoice.status !== "draft") problem(409, "This invoice is already published, being submitted, or awaiting confirmation");
       const seller = await loadSeller(req, invoice.sellerId, true);
-      normalizePetroleumPayload(invoice.payload, seller);
+      normalizePetroleumPayload(invoice.payload, seller, { requireLevy: true });
       const token = getToken(seller);
       // Compare-and-set prevents duplicate requests and blocks editing/deleting during submission.
       const locked = await Model.findOneAndUpdate({ ...invoiceFilter(req), status: "draft", updatedAt: invoice.updatedAt },
