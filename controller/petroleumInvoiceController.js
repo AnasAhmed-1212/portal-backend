@@ -84,7 +84,7 @@ export const createPetroleumHandlers = ({ Model = PetroleumInvoice, SellerModel 
         itemLinks: Object.hasOwn(req.body, "itemLinks") ? req.body.itemLinks : invoice.itemLinks,
         BuyerModel, ItemModel });
       const data = await Model.findOneAndUpdate({ ...invoiceFilter(req), status: "draft", updatedAt: req.body.updatedAt || invoice.updatedAt },
-        { $set: { ...selection, validationResponse: null, lastValidatedAt: null } }, { new: true, runValidators: true });
+        { $set: { ...selection, validationResponse: null, fbrResponse: null, lastValidatedAt: null } }, { new: true, runValidators: true });
       if (!data) problem(409, "The invoice changed. Reload it before saving.");
       res.json({ success: true, data });
     }),
@@ -99,12 +99,12 @@ export const createPetroleumHandlers = ({ Model = PetroleumInvoice, SellerModel 
       if (invoice.status !== "draft") problem(409, "Only drafts can be validated");
       const seller = await loadSeller(req, invoice.sellerId, true);
       // Keep the saved seller snapshot, but reject an identity change before using its credential.
-      normalizePetroleumPayload(invoice.payload, seller, { requireLevy: true });
+      normalizePetroleumPayload(invoice.payload, seller, { forFbr: true });
       let result;
       try { result = await requestFbr("validate", getToken(seller), invoice.payload); }
       catch (error) { if (error.status) throw error; problem(502, "FBR validation could not be reached. The invoice has not been submitted."); }
       const data = await Model.findOneAndUpdate({ ...invoiceFilter(req), status: "draft", updatedAt: invoice.updatedAt },
-        { $set: { validationResponse: result.body, lastValidatedAt: result.valid ? new Date() : null } }, { new: true });
+        { $set: { validationResponse: result.body, fbrResponse: null, lastValidatedAt: result.valid ? new Date() : null } }, { new: true });
       if (!data) problem(409, "The invoice changed during validation. Reload it and validate again.");
       res.status(result.valid ? 200 : 422).json({ success: result.valid, data, error: result.valid ? undefined : result.error, fbrResponse: result.body });
     }),
@@ -113,7 +113,7 @@ export const createPetroleumHandlers = ({ Model = PetroleumInvoice, SellerModel 
       checkVersion(req, invoice);
       if (invoice.status !== "draft") problem(409, "This invoice is already published, being submitted, or awaiting confirmation");
       const seller = await loadSeller(req, invoice.sellerId, true);
-      normalizePetroleumPayload(invoice.payload, seller, { requireLevy: true });
+      normalizePetroleumPayload(invoice.payload, seller, { forFbr: true });
       const token = getToken(seller);
       // Compare-and-set prevents duplicate requests and blocks editing/deleting during submission.
       const locked = await Model.findOneAndUpdate({ ...invoiceFilter(req), status: "draft", updatedAt: invoice.updatedAt },
@@ -123,7 +123,7 @@ export const createPetroleumHandlers = ({ Model = PetroleumInvoice, SellerModel 
       try {
         const validation = await requestFbr("validate", token, locked.payload);
         if (!validation.valid) {
-          await Model.updateOne({ _id: locked._id, status: "submitting" }, { $set: { status: "draft", validationResponse: validation.body, lastValidatedAt: null } });
+          await Model.updateOne({ _id: locked._id, status: "submitting" }, { $set: { status: "draft", validationResponse: validation.body, fbrResponse: null, lastValidatedAt: null } });
           return res.status(422).json({ success: false, error: validation.error, fbrResponse: validation.body });
         }
         postStarted = true;

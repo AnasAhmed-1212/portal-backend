@@ -17,9 +17,10 @@ const registration = (value, name, required = true) => {
   return result;
 };
 
-const levyOptions = ["No Levy", "Quantity", "Value"];
+const levyOptions = ["No Levy", "Direct Sale", "Retail Sale", "Differential"];
+const legacyLevyOptions = ["quantity", "value"];
 
-export const normalizePetroleumPayload = (input, seller, { requireLevy = false } = {}) => {
+export const normalizePetroleumPayload = (input, seller, { forFbr = false } = {}) => {
   if (!input || typeof input !== "object" || Array.isArray(input)) fail("Upload one invoice JSON object");
   const sellerNTNCNIC = registration(seller.sellerNTNCNIC, "Seller NTN/CNIC");
   if (input.sellerNTNCNIC !== undefined && registration(input.sellerNTNCNIC, "sellerNTNCNIC") !== sellerNTNCNIC) fail("The uploaded seller NTN/CNIC does not match the selected seller");
@@ -50,20 +51,27 @@ export const normalizePetroleumPayload = (input, seller, { requireLevy = false }
       sroItemSerialNo: text(item.sroItemSerialNo, `${prefix} SRO item`, false),
       saleType: "Petroleum Products",
     };
-    for (const key of ["fixedNotifiedValueOrRetailPrice", "salesTaxWithheldAtSource", "furtherTax", "fedPayable", "discount"]) result[key] = number(item[key], `${prefix} ${key}`, true);
+    for (const key of ["salesTaxWithheldAtSource", "furtherTax", "fedPayable", "discount"]) result[key] = number(item[key], `${prefix} ${key}`, true);
     const levy = item.petroleumLevyOn;
     const levyText = typeof levy === "string" ? levy.trim().toLowerCase() : "";
     const levyOption = levyOptions.find((option) => option.toLowerCase() === levyText);
-    if (requireLevy && (!levyOption || levy !== levyOption)) {
-      fail(`${prefix}: choose No Levy, Quantity, or Value for Petroleum levy on, then save the invoice.`);
+    if (forFbr && (!levyOption || levy !== levyOption)) {
+      fail(`${prefix}: select the Petroleum Levy Rate (No Levy, Direct Sale, Retail Sale, or Differential) and save the invoice.`);
     }
     if (levyOption) {
       result.petroleumLevyOn = levyOption;
+    } else if (legacyLevyOptions.includes(levyText)) {
+      result.petroleumLevyOn = levy.trim();
     } else if (typeof levy === "number") {
-      // Preserve legacy draft values until the invoice owner confirms the levy basis.
       result.petroleumLevyOn = number(levy, `${prefix} petroleum levy`);
     } else if (levy != null && (typeof levy !== "string" || levyText)) {
-      fail(`${prefix}: Petroleum levy on must be No Levy, Quantity, or Value.`);
+      fail(`${prefix}: Petroleum Levy Rate must be No Levy, Direct Sale, Retail Sale, or Differential.`);
+    }
+    const fixedPrice = item.fixedNotifiedValueOrRetailPrice;
+    if (fixedPrice == null || fixedPrice === "") {
+      if (forFbr) fail(`${prefix}: enter the Fixed / Notified Value or Retail Price and save the invoice. Enter 0 when this field does not apply.`);
+    } else {
+      result.fixedNotifiedValueOrRetailPrice = number(fixedPrice, `${prefix} Fixed / Notified Value or Retail Price`);
     }
     return result;
   });
@@ -87,8 +95,12 @@ export const inspectPetroleumResponse = (httpOk, body, publishing = false) => {
     !(Array.isArray(body.errors) && body.errors.length) && validation?.statusCode === "00" && !hasError(validation) &&
     (!statuses || (Array.isArray(statuses) && statuses.every((item) => item.statusCode === "00" && !hasError(item))));
   const invoiceNumber = typeof body?.invoiceNumber === "string" ? body.invoiceNumber.trim() : "";
+  const fixedPriceStatus = Array.isArray(statuses) ? statuses.find((item) => item?.errorCode === "0090") : undefined;
+  const fixedPriceError = fixedPriceStatus || validation?.errorCode === "0090"
+    ? `${/^\d+$/.test(fixedPriceStatus?.itemSNo) ? `Item ${fixedPriceStatus.itemSNo}: ` : ""}FBR requests a Fixed / Notified Value or Retail Price (0090). Enter the applicable amount, or verify the item's HS code and sale type in IRIS if no amount applies.`
+    : "";
   return { valid: Boolean(valid && (!publishing || invoiceNumber)), invoiceNumber,
-    error: validation?.error || (Array.isArray(statuses) ? statuses.find(hasError)?.error : "") || body?.error || "FBR did not confirm acceptance of this invoice" };
+    error: fixedPriceError || validation?.error || (Array.isArray(statuses) ? statuses.find(hasError)?.error : "") || body?.error || "FBR did not confirm acceptance of this invoice" };
 };
 
 export const requestPetroleumFbr = async (operation, token, payload, fetchImpl = fetch) => {

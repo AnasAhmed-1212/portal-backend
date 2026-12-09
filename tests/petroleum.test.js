@@ -101,22 +101,31 @@ test("registered buyers require NTN; unregistered NTN is optional", () => {
   assert.throws(() => normalizePetroleumPayload(p, seller), /NTN/);
 });
 
-test("petroleum drafts normalize levy labels and require a selection for every line before calling FBR", async () => {
+test("petroleum drafts require the IRIS levy category and an explicit notified value for every line before calling FBR", async () => {
   const input = sample();
-  input.items = [" no levy ", "quantity", "Value"].map((petroleumLevyOn) => ({ ...input.items[0], petroleumLevyOn }));
+  input.items = [" no levy ", "direct sale", "RETAIL SALE", "Differential"].map((petroleumLevyOn, index) => ({
+    ...input.items[0], petroleumLevyOn, fixedNotifiedValueOrRetailPrice: index === 2 ? 125.75 : 0,
+  }));
   const { state, handlers } = harness(async (operation, _token, payload) => {
-    assert.equal(operation, "validate");
-    assert.deepEqual(payload.items.map((item) => item.petroleumLevyOn), ["No Levy", "Quantity", "Value"]);
-    return { valid: true, body: validBody() };
+    assert.deepEqual(payload.items.map((item) => item.petroleumLevyOn), ["No Levy", "Direct Sale", "Retail Sale", "Differential"]);
+    assert.deepEqual(payload.items.map((item) => item.fixedNotifiedValueOrRetailPrice), [0, 0, 125.75, 0]);
+    const body = validBody(operation === "publish");
+    return { valid: true, body, invoiceNumber: body.invoiceNumber };
   });
   const draft = normalizePetroleumPayload(input, seller);
-  for (const petroleumLevyOn of [undefined, 0, 123]) {
-    state.payload = { ...draft, items: draft.items.map((item, index) => index === 1 ? { ...item, petroleumLevyOn } : item) };
+  for (const [change, expected] of [
+    ...[undefined, 0, 123, "Quantity", "Value"].map((petroleumLevyOn) => [{ petroleumLevyOn }, /Item 2.*Petroleum Levy Rate/]),
+    [{ fixedNotifiedValueOrRetailPrice: undefined }, /Item 2.*Fixed \/ Notified Value/],
+    [{ fixedNotifiedValueOrRetailPrice: "" }, /Item 2.*Fixed \/ Notified Value/],
+  ]) {
+    state.payload = normalizePetroleumPayload({
+      ...draft, items: draft.items.map((item, index) => index === 1 ? { ...item, ...change } : item),
+    }, seller);
     for (const operation of ["validate", "publish"]) {
       const res = response();
       await handlers[operation](req(), res);
       assert.equal(res.statusCode, 400);
-      assert.match(res.body.error, /Item 2.*Petroleum levy on/);
+      assert.match(res.body.error, expected);
       assert.equal(state.status, "draft");
     }
   }
@@ -124,6 +133,9 @@ test("petroleum drafts normalize levy labels and require a selection for every l
   const res = response();
   await handlers.validate(req(), res);
   assert.equal(res.statusCode, 200);
+  const publish = response();
+  await handlers.publish(req(), publish);
+  assert.equal(publish.statusCode, 200);
 });
 
 test("FBR success requires explicit valid status, valid item statuses and a receipt for publication", () => {
@@ -136,6 +148,11 @@ test("FBR success requires explicit valid status, valid item statuses and a rece
   assert.equal(inspectPetroleumResponse(true, validBody()).valid, true);
   assert.equal(inspectPetroleumResponse(true, validBody(), true).valid, false);
   assert.equal(inspectPetroleumResponse(true, validBody(true), true).valid, true);
+  const rejection = inspectPetroleumResponse(true, {
+    validationResponse: { statusCode: "01", invoiceStatuses: [{ statusCode: "01", itemSNo: "2", errorCode: "0090" }] },
+  });
+  assert.equal(rejection.valid, false);
+  assert.match(rejection.error, /Item 2:.*Fixed \/ Notified Value or Retail Price \(0090\)/);
 });
 
 test("the FBR client uses production endpoints, exact payloads and server credentials without retries", async () => {

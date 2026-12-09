@@ -75,11 +75,14 @@ sections 4, 5 and 9 (accessed 2026-11-16).
   `1.43%`. Registered buyers require NTN/CNIC. It is optional for unregistered buyers.
 - A successful validation must explicitly contain `validationResponse.statusCode`
   `00` and no failing item statuses. Publication also requires an FBR invoice number.
-- FBR can require `petroleumLevyOn` on each petroleum line even though the v1.12
-  invoice-item table omits it. Before validating or publishing, choose the applicable
-  basis for every line and save. The portal sends `No Levy`, `Quantity`, or `Value`
-  as text. Drafts can be saved before this choice. Review legacy numeric entries
-  and choose the applicable basis, including drafts previously showing a default of zero.
+- Choose the Petroleum Levy Rate shown in IRIS for each line. The portal sends the
+  label in `petroleumLevyOn` (`No Levy`, `Direct Sale`, `Retail Sale`, or
+  `Differential`). Re-select the category on drafts using the older choices.
+- Enter `fixedNotifiedValueOrRetailPrice` as a number on each line before sending to
+  FBR. Use the applicable notified value or retail price, and enter zero when the
+  field does not apply. FBR error `0090` identifies a value the portal should review.
+  If there is no applicable amount, verify the product's HS code and sale type in
+  IRIS. Drafts can be saved while these fields are being completed.
 
 The user's example is supported as an input shape; its particular HS code, rate,
 SRO and totals are not certification that FBR will accept it for a real seller.
