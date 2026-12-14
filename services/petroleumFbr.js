@@ -1,3 +1,6 @@
+import { cleanFbrText, toFbrProductDescription } from "./fbrInvoiceFields.js";
+import { inspectFbrInvoiceResponse } from "./fbrInvoiceResponse.js";
+
 // FBR DI v1.12: https://download1.fbr.gov.pk/Docs/20257301172130815TechnicalDocumentationforDIAPIV1.12.pdf
 // Scenario IDs belong to sandbox payloads; this service sends production invoices.
 const fail = (message) => { const error = new Error(message); error.status = 400; throw error; };
@@ -24,12 +27,17 @@ export const normalizePetroleumPayload = (input, seller, { forFbr = false } = {}
   if (!input || typeof input !== "object" || Array.isArray(input)) fail("Upload one invoice JSON object");
   const sellerNTNCNIC = registration(seller.sellerNTNCNIC, "Seller NTN/CNIC");
   if (input.sellerNTNCNIC !== undefined && registration(input.sellerNTNCNIC, "sellerNTNCNIC") !== sellerNTNCNIC) fail("The uploaded seller NTN/CNIC does not match the selected seller");
+  const sellerDetails = forFbr ? input : seller;
+  const partyText = (value, name) => text(
+    forFbr && typeof value === "string" ? cleanFbrText(value).replaceAll('"', "'") : value,
+    name,
+  );
   if (input.scenarioId !== undefined && input.scenarioId !== "SN012") fail("Petroleum invoices use scenario SN012");
   if (!["Sale Invoice", "Debit Note"].includes(input.invoiceType)) fail("Invoice type must be Sale Invoice or Debit Note");
   const date = text(input.invoiceDate, "invoiceDate");
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date)) || new Date(date).toISOString().slice(0, 10) !== date) fail("Invoice date must be a valid yyyy-MM-dd date");
   if (!["Registered", "Unregistered"].includes(input.buyerRegistrationType)) fail("Choose Registered or Unregistered for the buyer");
-  const ref = text(input.invoiceRefNo, "invoiceRefNo", false);
+  const ref = forFbr && input.invoiceType === "Sale Invoice" ? "" : text(input.invoiceRefNo, "invoiceRefNo", false);
   if (input.invoiceType === "Debit Note" && !ref) fail("Debit notes require the original FBR invoice reference");
   if (!Array.isArray(input.items) || !input.items.length || input.items.length > 100) fail("An invoice must contain between 1 and 100 items");
   const items = input.items.map((item, index) => {
@@ -40,13 +48,17 @@ export const normalizePetroleumPayload = (input, seller, { forFbr = false } = {}
     if (!/^\d{4}\.\d{4}$/.test(hsCode)) fail(`${prefix}: HS code must use 0000.0000 format`);
     const quantity = number(item.quantity, `${prefix} quantity`);
     if (!quantity) fail(`${prefix}: quantity must be greater than zero`);
+    const description = forFbr && typeof item.productDescription === "string"
+      ? toFbrProductDescription(item.productDescription)
+      : item.productDescription;
+    const extraTax = item.extraTax === "" ? 0 : number(item.extraTax, `${prefix} extra tax`, true);
     const result = {
-      hsCode, productDescription: text(item.productDescription, `${prefix} description`),
+      hsCode, productDescription: text(description, `${prefix} description`),
       rate: text(item.rate, `${prefix} rate`), uoM: text(item.uoM, `${prefix} unit`), quantity,
       totalValues: number(item.totalValues, `${prefix} total value`),
       valueSalesExcludingST: number(item.valueSalesExcludingST, `${prefix} value excluding sales tax`),
       salesTaxApplicable: number(item.salesTaxApplicable, `${prefix} sales tax`),
-      extraTax: item.extraTax === "" ? "" : number(item.extraTax, `${prefix} extra tax`, true),
+      extraTax: !forFbr && item.extraTax === "" ? "" : extraTax,
       sroScheduleNo: text(item.sroScheduleNo, `${prefix} SRO schedule`, false),
       sroItemSerialNo: text(item.sroItemSerialNo, `${prefix} SRO item`, false),
       saleType: "Petroleum Products",
@@ -77,11 +89,11 @@ export const normalizePetroleumPayload = (input, seller, { forFbr = false } = {}
   });
   return {
     invoiceType: input.invoiceType, invoiceDate: date, sellerNTNCNIC,
-    sellerBusinessName: text(seller.sellerBusinessName, "Seller business name"),
-    sellerProvince: text(seller.sellerProvince, "Seller province"), sellerAddress: text(seller.sellerAddress, "Seller address"),
+    sellerBusinessName: partyText(sellerDetails.sellerBusinessName, "Seller business name"),
+    sellerProvince: text(sellerDetails.sellerProvince, "Seller province"), sellerAddress: partyText(sellerDetails.sellerAddress, "Seller address"),
     buyerNTNCNIC: registration(input.buyerNTNCNIC, "Buyer NTN/CNIC", input.buyerRegistrationType === "Registered"),
-    buyerBusinessName: text(input.buyerBusinessName, "Buyer business name"),
-    buyerProvince: text(input.buyerProvince, "Buyer province"), buyerAddress: text(input.buyerAddress, "Buyer address"),
+    buyerBusinessName: partyText(input.buyerBusinessName, "Buyer business name"),
+    buyerProvince: text(input.buyerProvince, "Buyer province"), buyerAddress: partyText(input.buyerAddress, "Buyer address"),
     buyerRegistrationType: input.buyerRegistrationType, invoiceRefNo: ref, items,
   };
 };
@@ -94,13 +106,13 @@ export const inspectPetroleumResponse = (httpOk, body, publishing = false) => {
     (body.statusCode === undefined || body.statusCode === "00") &&
     !(Array.isArray(body.errors) && body.errors.length) && validation?.statusCode === "00" && !hasError(validation) &&
     (!statuses || (Array.isArray(statuses) && statuses.every((item) => item.statusCode === "00" && !hasError(item))));
-  const invoiceNumber = typeof body?.invoiceNumber === "string" ? body.invoiceNumber.trim() : "";
+  const { invoiceNumber, malformed, error: gatewayError } = inspectFbrInvoiceResponse(httpOk, body, publishing);
   const fixedPriceStatus = Array.isArray(statuses) ? statuses.find((item) => item?.errorCode === "0090") : undefined;
   const fixedPriceError = fixedPriceStatus || validation?.errorCode === "0090"
     ? `${/^\d+$/.test(fixedPriceStatus?.itemSNo) ? `Item ${fixedPriceStatus.itemSNo}: ` : ""}FBR requests a Fixed / Notified Value or Retail Price (0090). Enter the applicable amount, or verify the item's HS code and sale type in IRIS if no amount applies.`
     : "";
-  return { valid: Boolean(valid && (!publishing || invoiceNumber)), invoiceNumber,
-    error: fixedPriceError || validation?.error || (Array.isArray(statuses) ? statuses.find(hasError)?.error : "") || body?.error || "FBR did not confirm acceptance of this invoice" };
+  return { valid: Boolean(valid && !malformed && (!publishing || invoiceNumber)), invoiceNumber, malformed,
+    error: malformed ? gatewayError : fixedPriceError || validation?.error || (Array.isArray(statuses) ? statuses.find(hasError)?.error : "") || body?.error || "FBR did not confirm acceptance of this invoice" };
 };
 
 export const requestPetroleumFbr = async (operation, token, payload, fetchImpl = fetch) => {

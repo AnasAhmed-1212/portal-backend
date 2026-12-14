@@ -99,9 +99,9 @@ export const createPetroleumHandlers = ({ Model = PetroleumInvoice, SellerModel 
       if (invoice.status !== "draft") problem(409, "Only drafts can be validated");
       const seller = await loadSeller(req, invoice.sellerId, true);
       // Keep the saved seller snapshot, but reject an identity change before using its credential.
-      normalizePetroleumPayload(invoice.payload, seller, { forFbr: true });
+      const payload = normalizePetroleumPayload(invoice.payload, seller, { forFbr: true });
       let result;
-      try { result = await requestFbr("validate", getToken(seller), invoice.payload); }
+      try { result = await requestFbr("validate", getToken(seller), payload); }
       catch (error) { if (error.status) throw error; problem(502, "FBR validation could not be reached. The invoice has not been submitted."); }
       const data = await Model.findOneAndUpdate({ ...invoiceFilter(req), status: "draft", updatedAt: invoice.updatedAt },
         { $set: { validationResponse: result.body, fbrResponse: null, lastValidatedAt: result.valid ? new Date() : null } }, { new: true });
@@ -113,7 +113,7 @@ export const createPetroleumHandlers = ({ Model = PetroleumInvoice, SellerModel 
       checkVersion(req, invoice);
       if (invoice.status !== "draft") problem(409, "This invoice is already published, being submitted, or awaiting confirmation");
       const seller = await loadSeller(req, invoice.sellerId, true);
-      normalizePetroleumPayload(invoice.payload, seller, { forFbr: true });
+      const payload = normalizePetroleumPayload(invoice.payload, seller, { forFbr: true });
       const token = getToken(seller);
       // Compare-and-set prevents duplicate requests and blocks editing/deleting during submission.
       const locked = await Model.findOneAndUpdate({ ...invoiceFilter(req), status: "draft", updatedAt: invoice.updatedAt },
@@ -121,17 +121,19 @@ export const createPetroleumHandlers = ({ Model = PetroleumInvoice, SellerModel 
       if (!locked) problem(409, "The invoice changed or another submission is already in progress");
       let postStarted = false;
       try {
-        const validation = await requestFbr("validate", token, locked.payload);
+        const validation = await requestFbr("validate", token, payload);
         if (!validation.valid) {
           await Model.updateOne({ _id: locked._id, status: "submitting" }, { $set: { status: "draft", validationResponse: validation.body, fbrResponse: null, lastValidatedAt: null } });
           return res.status(422).json({ success: false, error: validation.error, fbrResponse: validation.body });
         }
         postStarted = true;
-        const result = await requestFbr("publish", token, locked.payload);
+        const result = await requestFbr("publish", token, payload);
         if (!result.valid) {
           // Only an explicit FBR rejection is safe to retry. All ambiguous responses stay blocked.
-          const hasItemReceipt = result.body?.validationResponse?.invoiceStatuses?.some?.((item) => item.invoiceNo || item.invoiceNumber);
-          const rejected = result.body?.validationResponse?.statusCode === "01" && !result.invoiceNumber && !hasItemReceipt;
+          const statuses = result.body?.validationResponse?.invoiceStatuses ?? result.body?.invoiceStatuses;
+          const hasItemReceipt = Array.isArray(statuses) && statuses.some((item) => item?.invoiceNo || item?.invoiceNumber);
+          const hasReceipt = result.invoiceNumber || result.body?.invoiceNumber || hasItemReceipt;
+          const rejected = !hasReceipt && (result.malformed || result.body?.validationResponse?.statusCode === "01");
           await Model.updateOne({ _id: locked._id, status: "submitting" }, { $set: { status: rejected ? "draft" : "uncertain", fbrResponse: result.body } });
           return res.status(rejected ? 422 : 502).json({ success: false, error: rejected ? result.error : "FBR acceptance is unconfirmed. Do not resubmit; ask your administrator to check FBR/IRIS first.", fbrResponse: result.body });
         }

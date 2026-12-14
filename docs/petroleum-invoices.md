@@ -32,7 +32,7 @@ seller's registered identity and encrypted FBR token from its seller record.
 2. Validate with FBR and review any invoice/item errors.
 3. Choose **Publish to FBR** and confirm the live submission. The backend validates
    the saved payload again before making one production POST.
-4. View the returned FBR invoice number and receipt; download the production JSON.
+4. View the returned FBR invoice number and receipt. Download the saved invoice JSON.
 
 Draft rows in the petroleum list also provide **Edit**, **Delete**, and **Publish**
 actions. Delete and Publish require confirmation. The list refreshes the current
@@ -73,6 +73,9 @@ sections 4, 5 and 9 (accessed 2026-11-16).
 - `saleType` is `Petroleum Products`. The field structure follows the DI model;
   the rate is the applicable FBR reference description rather than a universal
   `1.43%`. Registered buyers require NTN/CNIC. It is optional for unregistered buyers.
+- The production request sends blank Extra Tax as numeric zero and uses the
+  original FBR invoice reference for debit notes. Sale invoices send an empty
+  reference. Text cleanup for FBR applies to names, addresses and descriptions.
 - A successful validation must explicitly contain `validationResponse.statusCode`
   `00` and no failing item statuses. Publication also requires an FBR invoice number.
 - Choose the Petroleum Levy Rate shown in IRIS for each line. The portal sends the

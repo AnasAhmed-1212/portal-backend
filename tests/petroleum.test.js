@@ -170,6 +170,48 @@ test("the FBR client uses production endpoints, exact payloads and server creden
   }
 });
 
+test("existing petroleum drafts send FBR-compatible JSON in validation and publication", async () => {
+  const sent = [];
+  const { handlers, state } = harness((operation, token, payload) =>
+    requestPetroleumFbr(operation, token, payload, async (url, options) => {
+      const body = JSON.parse(options.body);
+      sent.push(body);
+      const incompatible = body.items.some((item) => typeof item.extraTax !== "number" || item.productDescription.includes('"')) ||
+        body.buyerAddress.includes("\n") || (body.invoiceType === "Sale Invoice" && body.invoiceRefNo !== "");
+      return incompatible
+        ? { ok: false, status: 400, json: async () => ({ Code: "03", error: "Requested JSON in Malformed" }) }
+        : { ok: true, status: 200, json: async () => validBody(url.endsWith("/postinvoicedata")) };
+    }));
+  Object.assign(state.payload, {
+    sellerBusinessName: "Saved Seller", buyerAddress: 'Fuel Station\n"Main Road"', scenarioId: "SN012",
+  });
+  Object.assign(state.payload.items[0], { extraTax: "", productDescription: 'Fuel\t3" line' });
+  state.payload.items.push({ ...state.payload.items[0], extraTax: 1.75 });
+  const saved = structuredClone(state.payload);
+
+  const validation = response();
+  await handlers.validate(req(), validation);
+  assert.equal(validation.statusCode, 200);
+  state.payload.invoiceType = "Debit Note";
+  state.payload.invoiceRefNo = "7654321DI1234567890123";
+  const publication = response();
+  await handlers.publish(req(), publication);
+  assert.equal(publication.statusCode, 200);
+  assert.equal(sent.length, 3);
+  assert.equal(sent[0].invoiceRefNo, "");
+  assert.equal(sent[1].invoiceRefNo, state.payload.invoiceRefNo);
+  assert.deepEqual(sent[1], sent[2]);
+  for (const body of sent) {
+    assert.equal(body.scenarioId, undefined);
+    assert.equal(body.sellerBusinessName, "Saved Seller");
+    assert.equal(body.buyerAddress, "Fuel Station 'Main Road'");
+    assert.equal(body.items[0].productDescription, "Fuel 3 inch line");
+    assert.equal(body.items[0].petroleumLevyOn, "No Levy");
+    assert.deepEqual(body.items.map((item) => item.extraTax), [0, 1.75]);
+  }
+  assert.deepEqual(state.payload, { ...saved, invoiceType: "Debit Note", invoiceRefNo: state.payload.invoiceRefNo });
+});
+
 test("anonymous/disabled users cannot use any petroleum route; an existing token follows permission changes", async (t) => {
   let current = { ...employee, canManagePetroleumInvoices: false };
   t.mock.method(User, "findById", () => ({ select() { return this; }, populate: async () => current }));
@@ -298,13 +340,21 @@ test("a validation network failure is safe to retry; a publish timeout blocks fu
   }
 });
 
-test("only an explicit FBR rejection releases publication for retry; malformed success stays uncertain", async () => {
-  for (const rejected of [true, false]) {
-    const { handlers, state } = harness(async (operation) => operation === "validate" ? { valid: true, body: validBody() } : {
-      valid: false, error: "Rejected", body: rejected ? { validationResponse: { statusCode: "01", error: "Rejected" } } : {},
+test("only an explicit FBR rejection without a receipt releases publication for retry", async () => {
+  const malformed = { Code: "03", error: "Requested JSON in Malformed" };
+  for (const [body, rejected] of [
+    [{ validationResponse: { statusCode: "01", error: "Rejected" } }, true],
+    [malformed, true],
+    [{ ...malformed, invoiceStatuses: [{ invoiceNo: "accepted-item-1" }] }, false],
+    [{}, false],
+  ]) {
+    const { handlers, state } = harness(async (operation) => {
+      if (operation === "validate") return { valid: true, body: validBody() };
+      return { ...inspectPetroleumResponse(body.Code !== "03", body, true), body };
     });
     const res = response(); await handlers.publish(req(), res);
     assert.equal(res.statusCode, rejected ? 422 : 502); assert.equal(state.status, rejected ? "draft" : "uncertain");
+    if (body === malformed) assert.match(res.body.error, /^FBR 03/);
   }
 });
 
